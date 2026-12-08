@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>ascii.conv</title>
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <main class="stage conv-stage" id="stage" aria-label="ASCII media converter stage">
+      <header class="stage-hud-top">
+        <div class="brand-group">
+          <div class="brand">ascii.conv</div>
+          <nav class="app-nav" aria-label="Workspace tools">
+            <a class="nav-link" href="./index.html">flowers</a>
+            <a class="nav-link active" href="./converter.html" aria-current="page">converter</a>
+          </nav>
+        </div>
+
+        <div class="hud-actions">
+          <button type="button" id="btn-open" class="hud-btn" title="Open file (O)">open</button>
+          <button type="button" id="btn-compare" class="hud-btn" title="Split compare curtain (C)">compare</button>
+          <button type="button" id="btn-zoom" class="hud-btn" title="Cycle canvas zoom (Z · 0 reset · middle-drag pan)">1×</button>
+          <button type="button" id="btn-play" class="hud-btn" title="Play / Pause (Space)" aria-label="Toggle playback">
+            <span id="icon-play">pause</span>
+          </button>
+          <button type="button" id="btn-keys" class="hud-btn" title="Keyboard & wheel shortcuts (?)">keys</button>
+        </div>
+      </header>
+
+      <div class="conv-viewport" id="conv-viewport">
+        <canvas id="conv-canvas" aria-label="Converted ASCII output canvas"></canvas>
+        <div class="conv-hint" id="conv-hint">scroll brush · alt+scroll cols · c compare · q mask · z zoom · ? keys</div>
+      </div>
+
+      <div class="drop-overlay" id="drop-overlay" hidden>
+        <div class="drop-overlay-label">drop image, gif, or video</div>
+      </div>
+
+      <div class="keys-overlay" id="keys-overlay" role="dialog" aria-label="Keyboard shortcuts" hidden>
+        <div class="keys-box">
+          <div class="keys-box-header">
+            <span>shortcuts</span>
+            <button type="button" id="btn-close-keys" class="mini-btn" title="Close (Esc)">close</button>
+          </div>
+          <div class="keys-grid" id="keys-grid"></div>
+        </div>
+      </div>
+
+      <div class="conv-timeline" id="conv-timeline" aria-label="Animation timeline">
+        <button type="button" id="btn-prev-frame" class="mini-btn" title="Previous frame (← or ,)">prev</button>
+        <button type="button" id="btn-next-frame" class="mini-btn" title="Next frame (→ or .)">next</button>
+        <input id="ctrl-frame-scrub" type="range" min="0" max="23" step="1" value="0" aria-label="Scrub frame" />
+        <span class="timeline-meta" id="timeline-meta">01/24 · 15 fps</span>
+      </div>
+
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+      <input id="file-input" type="file" accept="image/*,video/mp4,video/webm,.gif" hidden />
+    </main>
+
+    <aside class="controls-drawer" id="controls-drawer" aria-label="Converter controls">
+      <div class="drawer-header">
+        <span class="drawer-heading">controls</span>
+        <div class="drawer-header-actions">
+          <button type="button" id="btn-undo" class="mini-btn" title="Undo (Ctrl+Z)" disabled>undo</button>
+          <button type="button" id="btn-load-sample" class="mini-btn" title="Load animated sample">sample</button>
+          <button type="button" id="btn-reset" class="mini-btn" title="Reset defaults">reset</button>
+        </div>
+      </div>
+
+      <div class="drawer-scroll">
+        <details class="ctrl-section" open>
+          <summary>media</summary>
+          <div class="ctrl-body">
+            <button type="button" id="btn-open-drawer" class="secondary-btn btn-full">Open file</button>
+            <div class="media-meta" id="media-meta">sample.gif · 240×240 · 24f</div>
+            <div class="ctrl-row-2col" id="row-anim-controls">
+              <div class="ctrl-row">
+                <label for="ctrl-frame-step">Frame step</label>
+                <select id="ctrl-frame-step">
+                  <option value="1">1×</option>
+                  <option value="2">2×</option>
+                  <option value="3">3×</option>
+                </select>
+              </div>
+              <div class="ctrl-row">
+                <label for="ctrl-speed">Speed <output id="val-speed">1.00×</output></label>
+                <input id="ctrl-speed" type="range" min="0.25" max="2" step="0.05" />
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="ctrl-section" open>
+          <summary>engine</summary>
+          <div class="ctrl-body">
+            <div class="preset-strip" id="preset-strip" role="group" aria-label="Style presets">
+              <button type="button" class="preset-btn" data-preset="photo-ascii">photo+ascii</button>
+              <button type="button" class="preset-btn" data-preset="crt-rgb">crt rgb</button>
+              <button type="button" class="preset-btn" data-preset="braille">braille</button>
+              <button type="button" class="preset-btn" data-preset="terminal">terminal</button>
+              <button type="button" class="preset-btn" data-preset="blueprint">blueprint</button>
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-engine">Mode</label>
+              <select id="ctrl-engine">
+                <option value="shape6d">6D Shape</option>
+                <option value="brightness">Brightness Ramp</option>
+                <option value="sobel">Sobel Hybrid</option>
+                <option value="edges">Edges Only</option>
+                <option value="braille">2×4 Braille</option>
+              </select>
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-cols">Columns <output id="val-cols">100</output></label>
+              <input id="ctrl-cols" type="range" min="30" max="200" step="2" />
+            </div>
+            <div class="ctrl-row" id="row-charset">
+              <label for="ctrl-charset">Charset</label>
+              <select id="ctrl-charset">
+                <option value="standard">Standard</option>
+                <option value="detailed">Detailed</option>
+                <option value="blocks">Blocks ░▒▓█</option>
+                <option value="minimal">Minimal .:*+#</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div class="ctrl-row" id="row-custom-ramp" hidden>
+              <label for="ctrl-custom-ramp">Custom ramp</label>
+              <input id="ctrl-custom-ramp" type="text" maxlength="80" spellcheck="false" />
+            </div>
+            <label class="ctrl-check" id="wrap-auto-sort">
+              <input id="ctrl-auto-sort" type="checkbox" />
+              <span>Auto-sort ramp by ink</span>
+            </label>
+            <div class="ctrl-row" id="row-shape-contrast">
+              <label for="ctrl-shape-contrast">Shape contrast <output id="val-shape-contrast">2.0</output></label>
+              <input id="ctrl-shape-contrast" type="range" min="1" max="4" step="0.1" />
+            </div>
+            <div class="ctrl-row" id="row-edge-thresh" hidden>
+              <label for="ctrl-edge-thresh">Edge threshold <output id="val-edge-thresh">0.24</output></label>
+              <input id="ctrl-edge-thresh" type="range" min="0.05" max="0.6" step="0.01" />
+            </div>
+            <div class="ctrl-row" id="row-braille-thresh" hidden>
+              <label for="ctrl-braille-thresh">Dot threshold <output id="val-braille-thresh">128</output></label>
+              <input id="ctrl-braille-thresh" type="range" min="16" max="240" step="2" />
+            </div>
+          </div>
+        </details>
+
+        <details class="ctrl-section">
+          <summary>preprocess</summary>
+          <div class="ctrl-body">
+            <div class="ctrl-row">
+              <label for="ctrl-brightness">Brightness <output id="val-brightness">0</output></label>
+              <input id="ctrl-brightness" type="range" min="-80" max="80" step="2" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-contrast">Contrast <output id="val-contrast">1.05</output></label>
+              <input id="ctrl-contrast" type="range" min="0.4" max="2.2" step="0.05" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-gamma">Gamma <output id="val-gamma">1.00</output></label>
+              <input id="ctrl-gamma" type="range" min="0.4" max="2.2" step="0.05" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-blur">Pre-blur <output id="val-blur">0</output></label>
+              <input id="ctrl-blur" type="range" min="0" max="3" step="1" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-dither">Dither</label>
+              <select id="ctrl-dither">
+                <option value="bayer">Bayer 4×4</option>
+                <option value="atkinson">Atkinson</option>
+                <option value="floyd">Floyd-Steinberg</option>
+                <option value="none">None</option>
+              </select>
+            </div>
+            <div class="ctrl-checks-grid">
+              <label class="ctrl-check">
+                <input id="ctrl-auto-contrast" type="checkbox" />
+                <span>Auto-contrast</span>
+              </label>
+              <label class="ctrl-check">
+                <input id="ctrl-invert" type="checkbox" />
+                <span>Invert luminance</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <details class="ctrl-section" open>
+          <summary>color &amp; mask</summary>
+          <div class="ctrl-body">
+            <div class="ctrl-row">
+              <label for="ctrl-color-mode">Mode</label>
+              <select id="ctrl-color-mode">
+                <option value="rgb">Full RGB</option>
+                <option value="tint">Mono tint</option>
+                <option value="gray">Grayscale</option>
+              </select>
+            </div>
+
+            <div class="palette-grid" id="tint-grid" role="group" aria-label="Mono tint presets" hidden>
+              <button type="button" class="pal-chip" data-tint="white" style="--sw:#e8e8e8">white</button>
+              <button type="button" class="pal-chip" data-tint="green" style="--sw:#72f1b8">green</button>
+              <button type="button" class="pal-chip" data-tint="amber" style="--sw:#ffb454">amber</button>
+              <button type="button" class="pal-chip" data-tint="crimson" style="--sw:#ff5c8a">crimson</button>
+              <button type="button" class="pal-chip" data-tint="sakura" style="--sw:#ffb7d5">sakura</button>
+              <button type="button" class="pal-chip" data-tint="ice" style="--sw:#9ce0ff">ice</button>
+              <button type="button" class="pal-chip" data-tint="custom" style="--sw:#888888">custom</button>
+            </div>
+
+            <div class="ctrl-row-inline" id="row-custom-fg" hidden>
+              <label for="ctrl-fg-color">Tint color</label>
+              <input id="ctrl-fg-color" type="color" />
+            </div>
+
+            <div class="ctrl-row-inline">
+              <label for="ctrl-bg-color">Background</label>
+              <input id="ctrl-bg-color" type="color" />
+            </div>
+
+            <div class="ctrl-row">
+              <label for="ctrl-bg-cutout">Bg cutout <output id="val-bg-cutout">0</output></label>
+              <input id="ctrl-bg-cutout" type="range" min="0" max="160" step="2" />
+            </div>
+
+            <div class="ctrl-row">
+              <label for="ctrl-photo-blend">Photo blend <output id="val-photo-blend">0.00</output></label>
+              <input id="ctrl-photo-blend" type="range" min="0" max="0.65" step="0.02" />
+            </div>
+
+            <div class="ctrl-divider">
+              <label class="ctrl-check">
+                <input id="ctrl-mask-enabled" type="checkbox" />
+                <span>Cutout &amp; subject mask</span>
+              </label>
+
+              <div class="mask-panel" id="mask-panel" hidden>
+                <div class="ctrl-row">
+                  <label for="ctrl-mask-mode">Mask mode</label>
+                  <select id="ctrl-mask-mode">
+                    <option value="keep-subject">Photo subject + ASCII bg</option>
+                    <option value="keep-only">ASCII subject (cut bg)</option>
+                    <option value="remove">Remove masked</option>
+                    <option value="ascii-only">ASCII on mask only</option>
+                  </select>
+                </div>
+                <div class="export-secondary-grid">
+                  <button type="button" id="btn-mask-paint" class="secondary-btn" title="Brush (B)">Brush</button>
+                  <button type="button" id="btn-mask-erase" class="secondary-btn" title="Erase (E)">Erase</button>
+                  <button type="button" id="btn-mask-lasso" class="secondary-btn" title="Freehand Lasso (L)">Lasso</button>
+                  <button type="button" id="btn-mask-wand" class="secondary-btn" title="Magic Wand (W)">Wand</button>
+                </div>
+                <button type="button" id="btn-mask-sam" class="secondary-btn btn-full" title="Interactive Smart Click (S)">Smart Click (SAM)</button>
+                <div class="ctrl-row" id="row-mask-brush">
+                  <label for="ctrl-mask-brush">Brush size <output id="val-mask-brush">28</output></label>
+                  <input id="ctrl-mask-brush" type="range" min="6" max="80" step="2" />
+                </div>
+                <div class="ctrl-row" id="row-wand-tol" hidden>
+                  <label for="ctrl-wand-tol">Wand tolerance <output id="val-wand-tol">28</output></label>
+                  <input id="ctrl-wand-tol" type="range" min="4" max="90" step="2" />
+                </div>
+                <div class="ctrl-row">
+                  <label for="ctrl-ai-model">AI model</label>
+                  <select id="ctrl-ai-model">
+                    <option value="rmbg">RMBG-1.4</option>
+                    <option value="modnet">MODNet</option>
+                    <option value="consensus">Consensus: RMBG + MODNet</option>
+                  </select>
+                </div>
+                <button type="button" id="btn-auto-bg" class="primary-btn">Auto detect subject</button>
+                <div class="export-progress" id="ai-progress" hidden>
+                  <div class="progress-track">
+                    <div class="progress-fill" id="ai-progress-fill"></div>
+                  </div>
+                  <span id="ai-status">Loading model...</span>
+                </div>
+                <div class="ctrl-row-2col">
+                  <div class="ctrl-row">
+                    <label for="ctrl-mask-cutoff">Cutoff <output id="val-mask-cutoff">0</output></label>
+                    <input id="ctrl-mask-cutoff" type="range" min="-60" max="60" step="2" />
+                  </div>
+                  <div class="ctrl-row">
+                    <label for="ctrl-mask-expand">Edge <output id="val-mask-expand">0</output></label>
+                    <input id="ctrl-mask-expand" type="range" min="-6" max="6" step="1" />
+                  </div>
+                </div>
+                <div class="ctrl-row">
+                  <label for="ctrl-mask-feather">Feather <output id="val-mask-feather">1</output></label>
+                  <input id="ctrl-mask-feather" type="range" min="0" max="6" step="1" />
+                </div>
+                <div class="ctrl-row-2col">
+                  <label class="ctrl-check">
+                    <input id="ctrl-mask-edgesnap" type="checkbox" />
+                    <span>Edge snap</span>
+                  </label>
+                  <label class="ctrl-check">
+                    <input id="ctrl-mask-overlay" type="checkbox" />
+                    <span>Show mask</span>
+                  </label>
+                </div>
+                <div class="export-secondary-grid">
+                  <button type="button" id="btn-mask-invert" class="secondary-btn">Invert mask</button>
+                  <button type="button" id="btn-mask-clear" class="secondary-btn">Clear mask</button>
+                </div>
+                <span class="mask-hint" id="mask-hint">drag to brush · scroll resizes · ctrl+z undo</span>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="ctrl-section" id="sec-history" open>
+          <summary><span>history <span class="hist-badge" id="hist-count">1</span></span></summary>
+          <div class="ctrl-body">
+            <div class="export-secondary-grid">
+              <button type="button" id="btn-hist-undo" class="secondary-btn" disabled>Undo</button>
+              <button type="button" id="btn-hist-redo" class="secondary-btn" disabled>Redo</button>
+            </div>
+            <div class="history-list" id="history-list" role="listbox" aria-label="Edit history"></div>
+          </div>
+        </details>
+
+        <details class="ctrl-section" open>
+          <summary>export</summary>
+          <div class="ctrl-body">
+            <div class="ctrl-row-2col">
+              <div class="ctrl-row">
+                <label for="ctrl-export-scale">Max size</label>
+                <select id="ctrl-export-scale">
+                  <option value="360">360px</option>
+                  <option value="480">480px</option>
+                  <option value="720">720px</option>
+                  <option value="1x">1×</option>
+                </select>
+              </div>
+              <div class="ctrl-row">
+                <label for="ctrl-export-colors">GIF colors</label>
+                <select id="ctrl-export-colors">
+                  <option value="32">32</option>
+                  <option value="64">64</option>
+                  <option value="96">96</option>
+                  <option value="128">128</option>
+                </select>
+              </div>
+            </div>
+
+            <button type="button" id="btn-export-gif" class="primary-btn">Export GIF</button>
+
+            <div class="export-progress" id="export-progress" hidden>
+              <div class="progress-track">
+                <div class="progress-fill" id="progress-fill"></div>
+              </div>
+              <span id="export-status">Encoding...</span>
+            </div>
+
+            <label class="ctrl-check">
+              <input id="ctrl-export-transparent" type="checkbox" />
+              <span>Transparent PNG / SVG</span>
+            </label>
+
+            <div class="export-secondary-grid">
+              <button type="button" id="btn-export-mp4" class="primary-btn">Video MP4</button>
+              <button type="button" id="btn-export-png" class="secondary-btn">PNG 2×</button>
+              <button type="button" id="btn-copy-png" class="secondary-btn">Copy PNG</button>
+              <button type="button" id="btn-export-svg" class="secondary-btn">Save SVG</button>
+              <button type="button" id="btn-copy-txt" class="secondary-btn">Copy text</button>
+              <button type="button" id="btn-download-txt" class="secondary-btn">Save .txt</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="./js/converter/app.js"></script>
+</body>
+</html>

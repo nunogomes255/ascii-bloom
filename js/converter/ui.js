@@ -1,0 +1,600 @@
+/**
+ * DOM bindings, state synchronization, conditional panels, progress bar, and toast controller
+ * for the ASCII Media Converter (`converter.html`).
+ */
+
+import { TINT_PRESETS } from './state.js';
+
+const $ = (id) => document.getElementById(id);
+
+export function createConverterUI(state, handlers) {
+  const els = {
+    stage: $('stage'),
+    fileInput: $('file-input'),
+    btnOpen: $('btn-open'),
+    btnOpenDrawer: $('btn-open-drawer'),
+    btnCompare: $('btn-compare'),
+    btnZoom: $('btn-zoom'),
+    btnPlay: $('btn-play'),
+    iconPlay: $('icon-play'),
+    btnUndo: $('btn-undo'),
+    btnLoadSample: $('btn-load-sample'),
+    btnReset: $('btn-reset'),
+    toast: $('toast'),
+
+    presetBtns: Array.from(document.querySelectorAll('#preset-strip .preset-btn')),
+
+    convTimeline: $('conv-timeline'),
+    btnPrevFrame: $('btn-prev-frame'),
+    btnNextFrame: $('btn-next-frame'),
+    ctrlFrameScrub: $('ctrl-frame-scrub'),
+    timelineMeta: $('timeline-meta'),
+    mediaMeta: $('media-meta'),
+    rowAnimControls: $('row-anim-controls'),
+    ctrlFrameStep: $('ctrl-frame-step'),
+    ctrlSpeed: $('ctrl-speed'),
+    valSpeed: $('val-speed'),
+
+    ctrlEngine: $('ctrl-engine'),
+    ctrlCols: $('ctrl-cols'),
+    valCols: $('val-cols'),
+    rowCharset: $('row-charset'),
+    ctrlCharset: $('ctrl-charset'),
+    rowCustomRamp: $('row-custom-ramp'),
+    ctrlCustomRamp: $('ctrl-custom-ramp'),
+    wrapAutoSort: $('wrap-auto-sort'),
+    ctrlAutoSort: $('ctrl-auto-sort'),
+    rowShapeContrast: $('row-shape-contrast'),
+    ctrlShapeContrast: $('ctrl-shape-contrast'),
+    valShapeContrast: $('val-shape-contrast'),
+    rowEdgeThresh: $('row-edge-thresh'),
+    ctrlEdgeThresh: $('ctrl-edge-thresh'),
+    valEdgeThresh: $('val-edge-thresh'),
+    rowBrailleThresh: $('row-braille-thresh'),
+    ctrlBrailleThresh: $('ctrl-braille-thresh'),
+    valBrailleThresh: $('val-braille-thresh'),
+
+    ctrlBrightness: $('ctrl-brightness'),
+    valBrightness: $('val-brightness'),
+    ctrlContrast: $('ctrl-contrast'),
+    valContrast: $('val-contrast'),
+    ctrlGamma: $('ctrl-gamma'),
+    valGamma: $('val-gamma'),
+    ctrlBlur: $('ctrl-blur'),
+    valBlur: $('val-blur'),
+    ctrlDither: $('ctrl-dither'),
+    ctrlAutoContrast: $('ctrl-auto-contrast'),
+    ctrlInvert: $('ctrl-invert'),
+
+    ctrlColorMode: $('ctrl-color-mode'),
+    tintGrid: $('tint-grid'),
+    tintChips: Array.from(document.querySelectorAll('#tint-grid .pal-chip')),
+    rowCustomFg: $('row-custom-fg'),
+    ctrlFgColor: $('ctrl-fg-color'),
+    ctrlBgColor: $('ctrl-bg-color'),
+    ctrlBgCutout: $('ctrl-bg-cutout'),
+    valBgCutout: $('val-bg-cutout'),
+    ctrlPhotoBlend: $('ctrl-photo-blend'),
+    valPhotoBlend: $('val-photo-blend'),
+
+    ctrlMaskEnabled: $('ctrl-mask-enabled'),
+    maskPanel: $('mask-panel'),
+    ctrlMaskMode: $('ctrl-mask-mode'),
+    btnMaskPaint: $('btn-mask-paint'),
+    btnMaskErase: $('btn-mask-erase'),
+    btnMaskLasso: $('btn-mask-lasso'),
+    btnMaskWand: $('btn-mask-wand'),
+    btnMaskSam: $('btn-mask-sam'),
+    rowMaskBrush: $('row-mask-brush'),
+    ctrlMaskBrush: $('ctrl-mask-brush'),
+    valMaskBrush: $('val-mask-brush'),
+    rowWandTol: $('row-wand-tol'),
+    ctrlWandTol: $('ctrl-wand-tol'),
+    valWandTol: $('val-wand-tol'),
+    ctrlAiModel: $('ctrl-ai-model'),
+    btnAutoBg: $('btn-auto-bg'),
+    aiProgress: $('ai-progress'),
+    aiProgressFill: $('ai-progress-fill'),
+    aiStatus: $('ai-status'),
+    ctrlMaskCutoff: $('ctrl-mask-cutoff'),
+    valMaskCutoff: $('val-mask-cutoff'),
+    ctrlMaskExpand: $('ctrl-mask-expand'),
+    valMaskExpand: $('val-mask-expand'),
+    ctrlMaskFeather: $('ctrl-mask-feather'),
+    valMaskFeather: $('val-mask-feather'),
+    ctrlMaskEdgeSnap: $('ctrl-mask-edgesnap'),
+    ctrlMaskOverlay: $('ctrl-mask-overlay'),
+    btnMaskInvert: $('btn-mask-invert'),
+    btnMaskClear: $('btn-mask-clear'),
+    maskHint: $('mask-hint'),
+
+    histCount: $('hist-count'),
+    btnHistUndo: $('btn-hist-undo'),
+    btnHistRedo: $('btn-hist-redo'),
+    historyList: $('history-list'),
+
+    ctrlExportScale: $('ctrl-export-scale'),
+    ctrlExportColors: $('ctrl-export-colors'),
+    btnExportGif: $('btn-export-gif'),
+    exportProgress: $('export-progress'),
+    progressFill: $('progress-fill'),
+    exportStatus: $('export-status'),
+    ctrlExportTransparent: $('ctrl-export-transparent'),
+    btnExportMp4: $('btn-export-mp4'),
+    btnExportPng: $('btn-export-png'),
+    btnCopyPng: $('btn-copy-png'),
+    btnExportSvg: $('btn-export-svg'),
+    btnCopyTxt: $('btn-copy-txt'),
+    btnDownloadTxt: $('btn-download-txt'),
+  };
+
+  let toastTimer = null;
+
+  function showToast(msg, durationMs = 2400) {
+    els.toast.textContent = msg;
+    els.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      els.toast.hidden = true;
+    }, durationMs);
+  }
+
+  function syncFromState() {
+    els.ctrlFrameStep.value = String(state.frameStep);
+    els.ctrlSpeed.value = String(state.playbackRate);
+    els.valSpeed.textContent = `${state.playbackRate.toFixed(2)}×`;
+
+    els.ctrlEngine.value = state.engine;
+    els.ctrlCols.value = String(state.cols);
+    els.valCols.textContent = String(state.cols);
+    els.ctrlCharset.value = state.charset;
+    els.ctrlCustomRamp.value = state.customRamp;
+    els.ctrlAutoSort.checked = Boolean(state.autoSortRamp);
+
+    const usesCharset = state.engine !== 'braille' && state.engine !== 'edges';
+    els.rowCharset.hidden = !usesCharset;
+    els.rowCustomRamp.hidden = !usesCharset || state.charset !== 'custom';
+    els.wrapAutoSort.hidden = !usesCharset;
+
+    els.rowShapeContrast.hidden = state.engine !== 'shape6d';
+    els.ctrlShapeContrast.value = String(state.shapeContrast);
+    els.valShapeContrast.textContent = state.shapeContrast.toFixed(1);
+
+    els.rowEdgeThresh.hidden = state.engine !== 'sobel' && state.engine !== 'edges';
+    els.ctrlEdgeThresh.value = String(state.edgeThreshold);
+    els.valEdgeThresh.textContent = state.edgeThreshold.toFixed(2);
+
+    els.rowBrailleThresh.hidden = state.engine !== 'braille';
+    els.ctrlBrailleThresh.value = String(state.brailleThreshold);
+    els.valBrailleThresh.textContent = String(state.brailleThreshold);
+
+    els.ctrlBrightness.value = String(state.brightness);
+    els.valBrightness.textContent = String(state.brightness);
+    els.ctrlContrast.value = String(state.contrast);
+    els.valContrast.textContent = state.contrast.toFixed(2);
+    els.ctrlGamma.value = String(state.gamma);
+    els.valGamma.textContent = state.gamma.toFixed(2);
+    els.ctrlBlur.value = String(state.blur);
+    els.valBlur.textContent = String(state.blur);
+    els.ctrlDither.value = state.dither;
+    els.ctrlAutoContrast.checked = Boolean(state.autoContrast);
+    els.ctrlInvert.checked = Boolean(state.invert);
+
+    els.ctrlColorMode.value = state.colorMode;
+    els.tintGrid.hidden = state.colorMode !== 'tint';
+    els.rowCustomFg.hidden = state.colorMode !== 'tint' || state.tintPreset !== 'custom';
+    for (const chip of els.tintChips) {
+      const isAct = chip.dataset.tint === state.tintPreset;
+      chip.classList.toggle('active', isAct);
+      chip.setAttribute('aria-pressed', String(isAct));
+    }
+    els.ctrlFgColor.value = state.fgColor;
+    els.ctrlBgColor.value = state.bgColor;
+
+    els.ctrlBgCutout.value = String(state.bgCutout);
+    els.valBgCutout.textContent = String(state.bgCutout);
+    els.ctrlPhotoBlend.value = String(state.photoBlend);
+    els.valPhotoBlend.textContent = state.photoBlend.toFixed(2);
+
+    els.ctrlMaskEnabled.checked = Boolean(state.maskEnabled);
+    els.maskPanel.hidden = !state.maskEnabled;
+    els.stage.classList.toggle('mask-cursor', Boolean(state.maskEnabled));
+    els.ctrlMaskMode.value = state.maskMode;
+    els.btnMaskPaint.classList.toggle('active-tool', state.maskTool === 'paint');
+    els.btnMaskErase.classList.toggle('active-tool', state.maskTool === 'erase');
+    els.btnMaskLasso.classList.toggle('active-tool', state.maskTool === 'lasso');
+    els.btnMaskWand.classList.toggle('active-tool', state.maskTool === 'wand');
+    els.btnMaskSam.classList.toggle('active-tool', state.maskTool === 'sam');
+
+    const isBrushTool = state.maskTool === 'paint' || state.maskTool === 'erase';
+    els.rowMaskBrush.hidden = !isBrushTool;
+    els.rowWandTol.hidden = state.maskTool !== 'wand';
+    els.ctrlMaskBrush.value = String(state.maskBrush);
+    els.valMaskBrush.textContent = String(state.maskBrush);
+    els.ctrlWandTol.value = String(state.wandTolerance);
+    els.valWandTol.textContent = String(state.wandTolerance);
+    els.ctrlAiModel.value = state.aiModel;
+
+    els.ctrlMaskCutoff.value = String(state.maskCutoff);
+    els.valMaskCutoff.textContent = String(state.maskCutoff);
+    els.ctrlMaskExpand.value = String(state.maskExpand);
+    els.valMaskExpand.textContent = String(state.maskExpand);
+    els.ctrlMaskFeather.value = String(state.maskFeather);
+    els.valMaskFeather.textContent = String(state.maskFeather);
+    els.ctrlMaskEdgeSnap.checked = Boolean(state.maskEdgeSnap);
+
+    const toolHints = {
+      paint: 'drag to brush · scroll resizes · q show mask',
+      erase: 'drag to erase · scroll resizes · q show mask',
+      lasso: 'drag loop around subject · alt+drag subtracts',
+      wand: 'click region to select · alt+click subtracts',
+      sam: 'left-click + subject · right-click / alt - bg',
+    };
+    els.maskHint.textContent = toolHints[state.maskTool] || toolHints.paint;
+
+    els.ctrlExportScale.value = String(state.exportGifScale);
+    els.ctrlExportColors.value = String(state.exportGifColors);
+    els.ctrlExportTransparent.checked = Boolean(state.exportTransparent);
+  }
+
+  function updateMediaInfo(media, gridCols = null, gridRows = null) {
+    const isAnim = media.frames.length > 1;
+    const gridTag = gridCols && gridRows ? ` · ${gridCols}×${gridRows}ch` : '';
+    els.mediaMeta.textContent = isAnim
+      ? `${media.name} · ${media.width}×${media.height} · ${media.frames.length}f${gridTag}`
+      : `${media.name} · ${media.width}×${media.height}${gridTag}`;
+    els.convTimeline.hidden = !isAnim;
+    els.btnPlay.hidden = !isAnim;
+    els.rowAnimControls.hidden = !isAnim;
+    els.stage.classList.toggle('static-media', !isAnim);
+    els.ctrlFrameScrub.max = String(Math.max(0, media.frames.length - 1));
+    els.ctrlFrameScrub.value = '0';
+  }
+
+  function updateGridMeta(media, gridCols, gridRows) {
+    const isAnim = media.frames.length > 1;
+    els.mediaMeta.textContent = isAnim
+      ? `${media.name} · ${media.width}×${media.height} · ${media.frames.length}f · ${gridCols}×${gridRows}ch`
+      : `${media.name} · ${media.width}×${media.height} · ${gridCols}×${gridRows}ch`;
+  }
+
+  function updateTimeline(frameIndex, frameCount, delayMs) {
+    if (frameCount <= 1) return;
+    const pad = frameCount >= 100 ? 3 : 2;
+    const cur = String(frameIndex + 1).padStart(pad, '0');
+    const tot = String(frameCount).padStart(pad, '0');
+    const fps = Math.max(1, Math.round(1000 / Math.max(20, delayMs / Math.max(0.25, state.playbackRate))));
+    els.ctrlFrameScrub.value = String(frameIndex);
+    els.timelineMeta.textContent = `${cur}/${tot} · ${fps} fps`;
+  }
+
+  function setPlaying(playing) {
+    els.iconPlay.textContent = playing ? 'pause' : 'play';
+    els.btnPlay.setAttribute('aria-pressed', String(!playing));
+  }
+
+  function setCompare(active) {
+    els.btnCompare.classList.toggle('active', active);
+    els.btnCompare.setAttribute('aria-pressed', String(active));
+    els.stage.classList.toggle('compare-cursor', active);
+  }
+
+  function setZoom(zoom) {
+    els.btnZoom.textContent = `${zoom}×`;
+    els.btnZoom.classList.toggle('active', zoom > 1);
+  }
+
+  function setMaskOverlay(active) {
+    els.ctrlMaskOverlay.checked = Boolean(active);
+  }
+
+  function setUndoState(canUndo, canRedo = false) {
+    els.btnUndo.disabled = !canUndo;
+    els.btnHistUndo.disabled = !canUndo;
+    els.btnHistRedo.disabled = !canRedo;
+  }
+
+  function renderHistory(items, canUndo, canRedo) {
+    setUndoState(canUndo, canRedo);
+    els.histCount.textContent = String(items.length);
+    els.historyList.textContent = '';
+
+    let activeEl = null;
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'hist-item';
+      if (item.isCurrent) btn.classList.add('active');
+      if (item.isFuture) btn.classList.add('future');
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(item.isCurrent));
+
+      const num = document.createElement('span');
+      num.className = 'hist-step-num';
+      num.textContent = String(item.index + 1).padStart(2, '0');
+
+      const lbl = document.createElement('span');
+      lbl.className = 'hist-step-label';
+      lbl.textContent = item.label;
+
+      btn.append(num, lbl);
+      btn.addEventListener('click', () => handlers.onJumpHistory(item.index));
+      els.historyList.appendChild(btn);
+      if (item.isCurrent) activeEl = btn;
+    }
+
+    if (activeEl) {
+      const list = els.historyList;
+      const top = activeEl.offsetTop;
+      const bottom = top + activeEl.offsetHeight;
+      if (top < list.scrollTop) list.scrollTop = top;
+      else if (bottom > list.scrollTop + list.clientHeight) {
+        list.scrollTop = bottom - list.clientHeight;
+      }
+    }
+  }
+
+  function setAiProgress(visible, fraction = 0, label = '') {
+    els.aiProgress.hidden = !visible;
+    els.aiProgressFill.style.width = `${Math.round(Math.max(0, Math.min(1, fraction)) * 100)}%`;
+    if (label) els.aiStatus.textContent = label;
+    els.btnAutoBg.disabled = visible;
+  }
+
+  function setExportProgress(visible, fraction = 0, label = '') {
+    els.exportProgress.hidden = !visible;
+    els.progressFill.style.width = `${Math.round(Math.max(0, Math.min(1, fraction)) * 100)}%`;
+    if (label) els.exportStatus.textContent = label;
+    const exportBtns = [
+      els.btnExportGif,
+      els.btnExportMp4,
+      els.btnExportPng,
+      els.btnCopyPng,
+      els.btnExportSvg,
+      els.btnCopyTxt,
+      els.btnDownloadTxt,
+    ];
+    for (const b of exportBtns) b.disabled = visible;
+  }
+
+  // Bind range helper (live preview on input, single labeled undo commit on change)
+  const bindRange = (el, key, parse, onMutate, labelFn) => {
+    el.addEventListener('input', () => {
+      state[key] = parse(el.value);
+      syncFromState();
+      onMutate();
+    });
+    el.addEventListener('change', () => {
+      handlers.onCommitHistory(labelFn ? labelFn(state[key]) : key);
+    });
+  };
+
+  // Top HUD & file triggers
+  const triggerOpen = () => els.fileInput.click();
+  els.btnOpen.addEventListener('click', triggerOpen);
+  els.btnOpenDrawer.addEventListener('click', triggerOpen);
+  els.fileInput.addEventListener('change', () => {
+    const file = els.fileInput.files?.[0];
+    els.fileInput.value = '';
+    if (file) handlers.onLoadFile(file);
+  });
+
+  els.btnCompare.addEventListener('click', () => handlers.onToggleCompare());
+  els.btnZoom.addEventListener('click', () => handlers.onCycleZoom());
+  els.btnPlay.addEventListener('click', () => handlers.onTogglePlay());
+  els.btnUndo.addEventListener('click', () => handlers.onUndo());
+  els.btnHistUndo.addEventListener('click', () => handlers.onUndo());
+  els.btnHistRedo.addEventListener('click', () => handlers.onRedo());
+  els.btnLoadSample.addEventListener('click', () => handlers.onLoadSample());
+  els.btnReset.addEventListener('click', () => handlers.onReset());
+
+  for (const btn of els.presetBtns) {
+    btn.addEventListener('click', () => handlers.onApplyPreset(btn.dataset.preset));
+  }
+
+  // Timeline
+  els.btnPrevFrame.addEventListener('click', () => handlers.onStepFrame(-1));
+  els.btnNextFrame.addEventListener('click', () => handlers.onStepFrame(1));
+  els.ctrlFrameScrub.addEventListener('input', () => {
+    handlers.onScrubFrame(Number(els.ctrlFrameScrub.value));
+  });
+
+  // Media controls
+  els.ctrlFrameStep.addEventListener('change', () => {
+    state.frameStep = Number(els.ctrlFrameStep.value) || 1;
+    handlers.onRenderOnly();
+    handlers.onCommitHistory(`Frame step: ${state.frameStep}×`);
+  });
+  bindRange(els.ctrlSpeed, 'playbackRate', parseFloat, () => handlers.onRenderOnly(), (v) => `Speed: ${v.toFixed(2)}×`);
+
+  // Engine controls (invalidate AsciiGrid cache)
+  els.ctrlEngine.addEventListener('change', () => {
+    state.engine = els.ctrlEngine.value;
+    syncFromState();
+    handlers.onGridParamsChange();
+    handlers.onCommitHistory(`Engine: ${els.ctrlEngine.selectedOptions[0]?.text || state.engine}`);
+  });
+  bindRange(els.ctrlCols, 'cols', (v) => parseInt(v, 10), () => handlers.onGridParamsChange(), (v) => `Columns: ${v}`);
+  els.ctrlCharset.addEventListener('change', () => {
+    state.charset = els.ctrlCharset.value;
+    syncFromState();
+    handlers.onGridParamsChange();
+    handlers.onCommitHistory(`Charset: ${state.charset}`);
+  });
+  els.ctrlCustomRamp.addEventListener('input', () => {
+    state.customRamp = els.ctrlCustomRamp.value;
+    handlers.onGridParamsChange();
+  });
+  els.ctrlCustomRamp.addEventListener('change', () => {
+    handlers.onCommitHistory('Custom ramp');
+  });
+  els.ctrlAutoSort.addEventListener('change', () => {
+    state.autoSortRamp = els.ctrlAutoSort.checked;
+    handlers.onGridParamsChange();
+    handlers.onCommitHistory(`Auto-sort: ${state.autoSortRamp ? 'on' : 'off'}`);
+  });
+  bindRange(els.ctrlShapeContrast, 'shapeContrast', parseFloat, () => handlers.onGridParamsChange(), (v) => `Shape contrast: ${v.toFixed(1)}`);
+  bindRange(els.ctrlEdgeThresh, 'edgeThreshold', parseFloat, () => handlers.onGridParamsChange(), (v) => `Edge thresh: ${v.toFixed(2)}`);
+  bindRange(els.ctrlBrailleThresh, 'brailleThreshold', (v) => parseInt(v, 10), () => handlers.onGridParamsChange(), (v) => `Dot thresh: ${v}`);
+
+  // Preprocess controls (invalidate AsciiGrid cache)
+  bindRange(els.ctrlBrightness, 'brightness', (v) => parseInt(v, 10), () => handlers.onGridParamsChange(), (v) => `Brightness: ${v}`);
+  bindRange(els.ctrlContrast, 'contrast', parseFloat, () => handlers.onGridParamsChange(), (v) => `Contrast: ${v.toFixed(2)}`);
+  bindRange(els.ctrlGamma, 'gamma', parseFloat, () => handlers.onGridParamsChange(), (v) => `Gamma: ${v.toFixed(2)}`);
+  bindRange(els.ctrlBlur, 'blur', (v) => parseInt(v, 10), () => handlers.onGridParamsChange(), (v) => `Pre-blur: ${v}`);
+  els.ctrlDither.addEventListener('change', () => {
+    state.dither = els.ctrlDither.value;
+    handlers.onGridParamsChange();
+    handlers.onCommitHistory(`Dither: ${state.dither}`);
+  });
+  els.ctrlAutoContrast.addEventListener('change', () => {
+    state.autoContrast = els.ctrlAutoContrast.checked;
+    handlers.onGridParamsChange();
+    handlers.onCommitHistory(`Auto-contrast: ${state.autoContrast ? 'on' : 'off'}`);
+  });
+  els.ctrlInvert.addEventListener('change', () => {
+    state.invert = els.ctrlInvert.checked;
+    handlers.onGridParamsChange();
+    handlers.onCommitHistory(`Invert: ${state.invert ? 'on' : 'off'}`);
+  });
+
+  // Color & mask controls
+  els.ctrlColorMode.addEventListener('change', () => {
+    state.colorMode = els.ctrlColorMode.value;
+    if (state.colorMode === 'tint' && state.tintPreset !== 'custom') {
+      const p = TINT_PRESETS[state.tintPreset];
+      if (p) {
+        state.fgColor = p.fg;
+        state.bgColor = p.bg;
+      }
+    }
+    syncFromState();
+    handlers.onGridParamsChange();
+    handlers.onCommitHistory(`Color: ${state.colorMode}`);
+  });
+
+  for (const chip of els.tintChips) {
+    chip.addEventListener('click', () => {
+      const key = chip.dataset.tint;
+      state.tintPreset = key;
+      if (key !== 'custom' && TINT_PRESETS[key]) {
+        state.fgColor = TINT_PRESETS[key].fg;
+        state.bgColor = TINT_PRESETS[key].bg;
+      }
+      syncFromState();
+      handlers.onGridParamsChange();
+      handlers.onCommitHistory(`Tint: ${key}`);
+    });
+  }
+
+  els.ctrlFgColor.addEventListener('input', () => {
+    state.fgColor = els.ctrlFgColor.value;
+    state.tintPreset = 'custom';
+    syncFromState();
+    handlers.onGridParamsChange();
+  });
+  els.ctrlFgColor.addEventListener('change', () => {
+    handlers.onCommitHistory(`Tint: ${state.fgColor}`);
+  });
+
+  els.ctrlBgColor.addEventListener('input', () => {
+    state.bgColor = els.ctrlBgColor.value;
+    handlers.onRenderOnly();
+  });
+  els.ctrlBgColor.addEventListener('change', () => {
+    handlers.onCommitHistory(`Bg: ${state.bgColor}`);
+  });
+
+  bindRange(els.ctrlBgCutout, 'bgCutout', (v) => parseInt(v, 10), () => handlers.onGridParamsChange(), (v) => `Bg cutout: ${v}`);
+  bindRange(els.ctrlPhotoBlend, 'photoBlend', parseFloat, () => handlers.onRenderOnly(), (v) => `Photo blend: ${v.toFixed(2)}`);
+
+  els.ctrlMaskEnabled.addEventListener('change', () => {
+    state.maskEnabled = els.ctrlMaskEnabled.checked;
+    syncFromState();
+    handlers.onGridParamsChange();
+    handlers.onCommitHistory(`Mask: ${state.maskEnabled ? 'on' : 'off'}`);
+  });
+  els.ctrlMaskMode.addEventListener('change', () => {
+    state.maskMode = els.ctrlMaskMode.value;
+    handlers.onGridParamsChange();
+    handlers.onCommitHistory(`Mask: ${els.ctrlMaskMode.selectedOptions[0]?.text || state.maskMode}`);
+  });
+  els.btnMaskPaint.addEventListener('click', () => {
+    state.maskTool = 'paint';
+    syncFromState();
+  });
+  els.btnMaskErase.addEventListener('click', () => {
+    state.maskTool = 'erase';
+    syncFromState();
+  });
+  els.btnMaskLasso.addEventListener('click', () => {
+    state.maskTool = 'lasso';
+    syncFromState();
+  });
+  els.btnMaskWand.addEventListener('click', () => {
+    state.maskTool = 'wand';
+    syncFromState();
+  });
+  els.btnMaskSam.addEventListener('click', () => {
+    state.maskTool = 'sam';
+    syncFromState();
+  });
+  bindRange(els.ctrlMaskBrush, 'maskBrush', (v) => parseInt(v, 10), () => handlers.onRenderOnly(), (v) => `Brush: ${v}`);
+  bindRange(els.ctrlWandTol, 'wandTolerance', (v) => parseInt(v, 10), () => {}, (v) => `Wand tol: ${v}`);
+  els.ctrlAiModel.addEventListener('change', () => {
+    state.aiModel = els.ctrlAiModel.value;
+    handlers.onCommitHistory(`AI model: ${state.aiModel}`);
+  });
+  els.btnAutoBg.addEventListener('click', () => handlers.onAutoRemoveBg());
+  bindRange(els.ctrlMaskCutoff, 'maskCutoff', (v) => parseInt(v, 10), () => handlers.onRefineMatte(), (v) => `Cutoff: ${v}`);
+  bindRange(els.ctrlMaskExpand, 'maskExpand', (v) => parseInt(v, 10), () => handlers.onRefineMatte(), (v) => `Edge: ${v}`);
+  bindRange(els.ctrlMaskFeather, 'maskFeather', (v) => parseInt(v, 10), () => handlers.onRefineMatte(), (v) => `Feather: ${v}`);
+  els.ctrlMaskEdgeSnap.addEventListener('change', () => {
+    state.maskEdgeSnap = els.ctrlMaskEdgeSnap.checked;
+    handlers.onRefineMatte();
+    handlers.onCommitHistory(`Edge snap: ${state.maskEdgeSnap ? 'on' : 'off'}`);
+  });
+  els.ctrlMaskOverlay.addEventListener('change', () => {
+    handlers.onSetMaskOverlay(els.ctrlMaskOverlay.checked);
+  });
+  els.btnMaskInvert.addEventListener('click', () => handlers.onInvertMask());
+  els.btnMaskClear.addEventListener('click', () => handlers.onClearMask());
+
+  // Export controls
+  els.ctrlExportScale.addEventListener('change', () => {
+    state.exportGifScale = els.ctrlExportScale.value;
+  });
+  els.ctrlExportColors.addEventListener('change', () => {
+    state.exportGifColors = Number(els.ctrlExportColors.value) || 64;
+  });
+  els.ctrlExportTransparent.addEventListener('change', () => {
+    state.exportTransparent = els.ctrlExportTransparent.checked;
+  });
+
+  els.btnExportGif.addEventListener('click', () => handlers.onExportGif());
+  els.btnExportMp4.addEventListener('click', () => handlers.onExportMp4());
+  els.btnExportPng.addEventListener('click', () => handlers.onExportPng());
+  els.btnCopyPng.addEventListener('click', () => handlers.onCopyPng());
+  els.btnExportSvg.addEventListener('click', () => handlers.onExportSvg());
+  els.btnCopyTxt.addEventListener('click', () => handlers.onCopyText());
+  els.btnDownloadTxt.addEventListener('click', () => handlers.onDownloadText());
+
+  syncFromState();
+
+  return {
+    els,
+    syncFromState,
+    updateMediaInfo,
+    updateGridMeta,
+    updateTimeline,
+    setPlaying,
+    setCompare,
+    setZoom,
+    setMaskOverlay,
+    setUndoState,
+    renderHistory,
+    setAiProgress,
+    setExportProgress,
+    showToast,
+  };
+}

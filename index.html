@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>ascii.bloom</title>
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <main class="stage" id="stage" aria-label="Interactive 3D ASCII flower canvas">
+      <canvas id="ascii-canvas"></canvas>
+
+      <header class="stage-hud-top">
+        <div class="brand-group">
+          <div class="brand">ascii.bloom</div>
+          <nav class="app-nav" aria-label="Workspace tools">
+            <a class="nav-link active" href="./index.html" aria-current="page">flowers</a>
+            <a class="nav-link" href="./converter.html">converter</a>
+          </nav>
+        </div>
+
+        <div class="hud-actions">
+          <button type="button" id="btn-play" class="hud-btn" title="Play / Pause (Space)" aria-label="Toggle animation">
+            <span id="icon-play">pause</span>
+          </button>
+          <button type="button" id="btn-replay-bloom" class="hud-btn" title="Replay bloom (B)">bloom</button>
+          <button type="button" id="btn-share" class="hud-btn" title="Copy link">share</button>
+          <button type="button" id="btn-gift-mode" class="hud-btn" title="Toggle gift view (G)">
+            <span id="label-gift-mode">gift</span>
+          </button>
+        </div>
+      </header>
+
+      <nav class="species-bar" id="species-bar" aria-label="Flower presets">
+        <button type="button" class="species-pill" data-species="lily">lily</button>
+        <button type="button" class="species-pill" data-species="rose">rose</button>
+        <button type="button" class="species-pill" data-species="tulip">tulip</button>
+        <button type="button" class="species-pill" data-species="daisy">daisy</button>
+        <button type="button" class="species-pill" data-species="sunflower">sunflower</button>
+        <button type="button" class="species-pill" data-species="sakura">sakura</button>
+        <button type="button" class="species-pill" data-species="orchid">orchid</button>
+        <button type="button" class="species-pill" data-species="lotus">lotus</button>
+        <button type="button" class="species-pill" data-species="datura">datura</button>
+        <button type="button" class="species-pill" data-species="lily_of_valley">lily of valley</button>
+        <button type="button" class="species-pill" data-species="ghost_flower">ghost flower</button>
+        <button type="button" class="species-pill" data-species="cravo">cravo</button>
+        <button type="button" class="species-pill" data-species="bouquet">bouquet</button>
+      </nav>
+
+      <button type="button" id="btn-exit-gift" class="exit-gift-pill" hidden title="Open controls (G)">
+        controls
+      </button>
+
+      <div class="stage-caption" id="stage-caption" aria-live="polite">
+        <p id="caption-text">for you ♥</p>
+        <span class="stage-hint" id="stage-hint">drag to rotate · scroll to zoom</span>
+      </div>
+
+      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    </main>
+
+    <aside class="controls-drawer" id="controls-drawer" aria-label="Controls">
+      <div class="drawer-header">
+        <span class="drawer-heading">controls</span>
+        <div class="drawer-header-actions">
+          <button type="button" id="btn-randomize" class="mini-btn" title="Randomize flower">random</button>
+          <button type="button" id="btn-reset" class="mini-btn" title="Reset defaults">reset</button>
+        </div>
+      </div>
+
+      <div class="drawer-scroll">
+        <details class="ctrl-section" open>
+          <summary>geometry</summary>
+          <div class="ctrl-body">
+            <div class="ctrl-row">
+              <label for="ctrl-bloom">Bloom <output id="val-bloom">0.85</output></label>
+              <input id="ctrl-bloom" type="range" min="0" max="1" step="0.01" />
+            </div>
+            <label class="ctrl-check">
+              <input id="ctrl-auto-bloom" type="checkbox" />
+              <span>Auto-bloom</span>
+            </label>
+            <div class="ctrl-row" id="row-orchid-variant" hidden>
+              <label for="ctrl-orchid-variant">Orchid variety</label>
+              <select id="ctrl-orchid-variant">
+                <option value="phalaenopsis">Phalaenopsis</option>
+                <option value="cattleya">Cattleya</option>
+                <option value="paphiopedilum">Paphiopedilum</option>
+                <option value="dendrobium">Dendrobium</option>
+              </select>
+            </div>
+            <div class="ctrl-row" id="row-petals">
+              <label for="ctrl-petals"><span id="label-petals">Petals</span> <output id="val-petals">6</output></label>
+              <input id="ctrl-petals" type="range" min="4" max="16" step="1" />
+            </div>
+            <div class="ctrl-row" id="row-layers">
+              <label for="ctrl-layers">Layers <output id="val-layers">2</output></label>
+              <input id="ctrl-layers" type="range" min="1" max="4" step="1" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-ratio">Width <output id="val-ratio">1.00</output></label>
+              <input id="ctrl-ratio" type="range" min="0.6" max="1.5" step="0.05" />
+            </div>
+            <div class="ctrl-row" id="row-stem-curve">
+              <label for="ctrl-stem-curve">Stem curve <output id="val-stem-curve">0.45</output></label>
+              <input id="ctrl-stem-curve" type="range" min="0" max="1.5" step="0.05" />
+            </div>
+            <div class="ctrl-row" id="row-foliage">
+              <label for="ctrl-foliage">Foliage <output id="val-foliage">1.00</output></label>
+              <input id="ctrl-foliage" type="range" min="0" max="1.5" step="0.05" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-zoom">Zoom <output id="val-zoom">1.00</output></label>
+              <input id="ctrl-zoom" type="range" min="0.6" max="1.6" step="0.05" />
+            </div>
+            <div class="ctrl-checks-grid">
+              <label class="ctrl-check">
+                <input id="ctrl-stem" type="checkbox" />
+                <span>Stem &amp; leaves</span>
+              </label>
+              <label class="ctrl-check">
+                <input id="ctrl-hearts" type="checkbox" />
+                <span>Hearts</span>
+              </label>
+              <label class="ctrl-check" id="wrap-wrapper-toggle">
+                <input id="ctrl-wrapper" type="checkbox" />
+                <span>Paper &amp; ribbon</span>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <details class="ctrl-section" open>
+          <summary>rendering</summary>
+          <div class="ctrl-body">
+            <div class="ctrl-row">
+              <label for="ctrl-density">Density <output id="val-density">1.00</output></label>
+              <input id="ctrl-density" type="range" min="0.6" max="1.6" step="0.05" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-ramp-mode">Charset</label>
+              <select id="ctrl-ramp-mode">
+                <option value="botanical">Botanical</option>
+                <option value="classic">Classic .,-~:;=!*#$@</option>
+                <option value="minimal">Minimal .:*+#</option>
+                <option value="blocks">Blocks ░▒▓█</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div class="ctrl-row" id="row-custom-ramp" hidden>
+              <label for="ctrl-custom-ramp">Custom ramp</label>
+              <input id="ctrl-custom-ramp" type="text" maxlength="32" spellcheck="false" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-contrast">Contrast <output id="val-contrast">1.00</output></label>
+              <input id="ctrl-contrast" type="range" min="0.6" max="1.6" step="0.05" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-glow">Glow <output id="val-glow">0.65</output></label>
+              <input id="ctrl-glow" type="range" min="0" max="1" step="0.05" />
+            </div>
+            <label class="ctrl-check">
+              <input id="ctrl-invert" type="checkbox" />
+              <span>Invert</span>
+            </label>
+          </div>
+        </details>
+
+        <details class="ctrl-section" open>
+          <summary>color</summary>
+          <div class="ctrl-body">
+            <div class="ctrl-row">
+              <label for="ctrl-color-mode">Mode</label>
+              <select id="ctrl-color-mode">
+                <option value="palette">Palette</option>
+                <option value="custom">Custom</option>
+                <option value="mono">Monochrome</option>
+              </select>
+            </div>
+
+            <div class="palette-grid" id="palette-grid" role="group" aria-label="Color palettes">
+              <button type="button" class="pal-chip" data-palette="scarlet" style="--sw:#e61c24">scarlet</button>
+              <button type="button" class="pal-chip" data-palette="crimson" style="--sw:#ff4d7d">crimson</button>
+              <button type="button" class="pal-chip" data-palette="blush" style="--sw:#ff9ec4">blush</button>
+              <button type="button" class="pal-chip" data-palette="sakura" style="--sw:#ffb7d5">sakura</button>
+              <button type="button" class="pal-chip" data-palette="lavender" style="--sw:#b388ff">lavender</button>
+              <button type="button" class="pal-chip" data-palette="moonlight" style="--sw:#c9bfff">moonlight</button>
+              <button type="button" class="pal-chip" data-palette="ghost" style="--sw:#cde8ff">ghost</button>
+              <button type="button" class="pal-chip" data-palette="sunset" style="--sw:#ff8c52">sunset</button>
+              <button type="button" class="pal-chip" data-palette="gold" style="--sw:#f8b81c">gold</button>
+              <button type="button" class="pal-chip" data-palette="ivory" style="--sw:#f4ede1">ivory</button>
+              <button type="button" class="pal-chip" data-palette="cyber" style="--sw:#38f5c8">cyber</button>
+              <button type="button" class="pal-chip" data-palette="mono" style="--sw:#6ee7b7">mono</button>
+            </div>
+
+            <div class="custom-colors-grid" id="custom-colors-grid" hidden>
+              <label class="color-picker">
+                <span>Petals</span>
+                <input id="ctrl-custom-petal" type="color" />
+              </label>
+              <label class="color-picker">
+                <span>Pistil</span>
+                <input id="ctrl-custom-pistil" type="color" />
+              </label>
+              <label class="color-picker">
+                <span>Stem</span>
+                <input id="ctrl-custom-stem" type="color" />
+              </label>
+            </div>
+
+            <div class="ctrl-row-inline">
+              <label for="ctrl-bg-color">Background</label>
+              <input id="ctrl-bg-color" type="color" />
+            </div>
+
+            <div class="ctrl-row">
+              <label for="ctrl-message">Caption</label>
+              <input id="ctrl-message" type="text" maxlength="48" placeholder="for you ♥" />
+            </div>
+          </div>
+        </details>
+
+        <details class="ctrl-section">
+          <summary>motion</summary>
+          <div class="ctrl-body">
+            <label class="ctrl-check">
+              <input id="ctrl-auto-rotate" type="checkbox" />
+              <span>Auto-rotate</span>
+            </label>
+            <div class="ctrl-row">
+              <label for="ctrl-spin">Spin <output id="val-spin">0.45</output></label>
+              <input id="ctrl-spin" type="range" min="-2" max="2" step="0.05" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-tilt">Pitch <output id="val-tilt">0.28</output></label>
+              <input id="ctrl-tilt" type="range" min="-0.6" max="0.9" step="0.02" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-wind">Wind <output id="val-wind">0.55</output></label>
+              <input id="ctrl-wind" type="range" min="0" max="1.5" step="0.05" />
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-hover">Hover <output id="val-hover">0.60</output></label>
+              <input id="ctrl-hover" type="range" min="0" max="1.5" step="0.05" />
+            </div>
+          </div>
+        </details>
+
+        <details class="ctrl-section" open>
+          <summary>export</summary>
+          <div class="ctrl-body">
+            <div class="ctrl-row">
+              <label for="ctrl-export-size">GIF size</label>
+              <select id="ctrl-export-size">
+                <option value="small">360×360</option>
+                <option value="medium">480×480</option>
+                <option value="wide">540×360</option>
+              </select>
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-export-loop">Loop</label>
+              <select id="ctrl-export-loop">
+                <option value="spin">360° spin</option>
+                <option value="bloom">Bloom cycle</option>
+                <option value="both">Bloom + spin</option>
+              </select>
+            </div>
+            <div class="ctrl-row-2col">
+              <div class="ctrl-row">
+                <label for="ctrl-export-frames">Frames <output id="val-export-frames">36</output></label>
+                <input id="ctrl-export-frames" type="range" min="20" max="60" step="4" />
+              </div>
+              <div class="ctrl-row">
+                <label for="ctrl-export-fps">FPS</label>
+                <select id="ctrl-export-fps">
+                  <option value="10">10</option>
+                  <option value="15">15</option>
+                  <option value="20">20</option>
+                </select>
+              </div>
+            </div>
+
+            <button type="button" id="btn-export-gif" class="primary-btn">Export GIF</button>
+
+            <div class="export-progress" id="export-progress" hidden>
+              <div class="progress-track">
+                <div class="progress-fill" id="progress-fill"></div>
+              </div>
+              <span id="export-status">Encoding...</span>
+            </div>
+
+            <label class="ctrl-check">
+              <input id="ctrl-png-transparent" type="checkbox" />
+              <span>Transparent PNG</span>
+            </label>
+
+            <div class="export-secondary-grid">
+              <button type="button" id="btn-export-png" class="secondary-btn">PNG 2×</button>
+              <button type="button" id="btn-copy-txt" class="secondary-btn">Copy text</button>
+              <button type="button" id="btn-download-txt" class="secondary-btn">Save .txt</button>
+              <button type="button" id="btn-copy-gift-link" class="secondary-btn">Gift link</button>
+            </div>
+
+            <div class="ctrl-row ctrl-divider">
+              <label for="ctrl-wallpaper-preset">Wallpaper</label>
+              <select id="ctrl-wallpaper-preset">
+                <option value="pc-1080">1920×1080 (HD)</option>
+                <option value="pc-4k">3840×2160 (4K)</option>
+                <option value="pc-ultrawide">2560×1080 (Ultrawide)</option>
+                <option value="phone-fhd">1080×2400 (Phone)</option>
+                <option value="phone-iphone">1290×2796 (iPhone)</option>
+              </select>
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-wallpaper-anim">Motion</label>
+              <select id="ctrl-wallpaper-anim">
+                <option value="gentle">Sway</option>
+                <option value="spin">360° spin</option>
+                <option value="bloom">Bloom</option>
+                <option value="both">Bloom + spin</option>
+              </select>
+            </div>
+            <button type="button" id="btn-export-wallpaper" class="secondary-btn btn-full">Wallpaper PNG</button>
+            <div class="export-secondary-grid">
+              <button type="button" id="btn-export-wallpaper-video" class="primary-btn">Video MP4</button>
+              <button type="button" id="btn-export-wallpaper-gif" class="secondary-btn">Wallpaper GIF</button>
+            </div>
+          </div>
+        </details>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
