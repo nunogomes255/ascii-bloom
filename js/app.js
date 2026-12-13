@@ -44,6 +44,10 @@ const interaction = new InteractionController(stageEl, (deltaZoom) => {
 });
 
 function replayBloom() {
+  if (state.autoBloom) {
+    state.autoBloom = false;
+    uiHandle?.syncUiFromState();
+  }
   bloomAnimActive = true;
   bloomAnimProgress = 0;
 }

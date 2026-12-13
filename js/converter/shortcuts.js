@@ -2,7 +2,7 @@
  * Pure keyboard and mouse-wheel shortcut mappings for `ascii.conv`.
  */
 
-import { VALID_ENGINES, VALID_DITHERS, VALID_COLOR_MODES } from './state.js';
+import { VALID_ENGINES, VALID_DITHERS, VALID_COLOR_MODES, BRUSH_MIN, BRUSH_MAX } from './state.js';
 
 export const SHORTCUT_GROUPS = [
   {
@@ -21,6 +21,7 @@ export const SHORTCUT_GROUPS = [
       ['q', 'quick mask overlay'],
       ['b / e', 'brush / erase tool'],
       ['l / w / s', 'lasso / wand / smart click'],
+      ['t', 'color bloom touch tool'],
       ['x', 'cycle mask mode'],
       ['[ / ]', 'brush size - / +'],
     ],
@@ -51,6 +52,21 @@ export const SHORTCUT_GROUPS = [
 
 function clamp(v, min, max) {
   return v < min ? min : v > max ? max : v;
+}
+
+/**
+ * Reversible adaptive step for brush sizing:
+ * fine 1-unit steps at 1..12, 2-unit steps at 12..32, 4-unit steps at 32..100.
+ */
+export function stepBrushSize(current, dir) {
+  const cur = Math.round(clamp(Number(current) || 24, BRUSH_MIN, BRUSH_MAX));
+  let delta;
+  if (dir < 0) {
+    delta = cur <= 12 ? 1 : cur <= 32 ? 2 : 4;
+  } else {
+    delta = cur < 12 ? 1 : cur < 32 ? 2 : 4;
+  }
+  return clamp(cur + dir * delta, BRUSH_MIN, BRUSH_MAX);
 }
 
 /**
@@ -93,7 +109,7 @@ export function applyWheelStep(state, ev) {
   }
 
   // Plain Scroll -> Brush size
-  const next = clamp((state.maskBrush || 28) + dir * 4, 6, 80);
+  const next = stepBrushSize(state.maskBrush, dir);
   const changed = next !== state.maskBrush;
   state.maskBrush = next;
   return { changed, gridDirty: false, label: `Brush: ${next}` };
@@ -142,7 +158,7 @@ export function applyKeyShortcut(state, ev) {
   // Brush size [ / ]
   if (key === '[' || key === ']') {
     const dir = key === ']' ? 1 : -1;
-    state.maskBrush = clamp((state.maskBrush || 28) + dir * 4, 6, 80);
+    state.maskBrush = stepBrushSize(state.maskBrush, dir);
     return { type: 'state', gridDirty: false, debounced: true, label: `Brush: ${state.maskBrush}` };
   }
 
@@ -167,31 +183,42 @@ export function applyKeyShortcut(state, ev) {
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'paint';
+    state.bloomTool = 'none';
     return { type: 'state', gridDirty: false, commit: wasOff, label: 'Mask tool: brush' };
   }
   if (lower === 'e') {
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'erase';
+    state.bloomTool = 'none';
     return { type: 'state', gridDirty: false, commit: wasOff, label: 'Mask tool: erase' };
   }
   if (lower === 'l') {
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'lasso';
+    state.bloomTool = 'none';
     return { type: 'state', gridDirty: false, commit: wasOff, label: 'Mask tool: lasso' };
   }
   if (lower === 'w') {
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'wand';
+    state.bloomTool = 'none';
     return { type: 'state', gridDirty: false, commit: wasOff, label: 'Mask tool: wand' };
   }
   if (lower === 's') {
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'sam';
+    state.bloomTool = 'none';
     return { type: 'state', gridDirty: false, commit: wasOff, label: 'Mask tool: smart click' };
+  }
+  if (lower === 't') {
+    const wasOff = !state.bloomEnabled;
+    state.bloomEnabled = true;
+    state.bloomTool = 'touch';
+    return { type: 'bloom-touch', gridDirty: false, commit: wasOff, label: 'Bloom tool: touch' };
   }
   if (lower === 'x') {
     const modes = ['keep-subject', 'keep-only', 'remove', 'ascii-only'];

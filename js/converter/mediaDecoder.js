@@ -14,18 +14,46 @@ import { GifReader } from '../vendor/omggif.mjs';
  */
 export function decodeGifBuffer(bytes, opts = {}) {
   const maxFrames = Math.max(1, Math.min(360, opts.maxFrames ?? 240));
+  const maxDim = Math.max(64, Math.min(2048, opts.maxDim ?? 1200));
   const reader = new GifReader(bytes);
-  const width = reader.width;
-  const height = reader.height;
+  const rawW = reader.width;
+  const rawH = reader.height;
   const rawCount = reader.numFrames();
-  if (rawCount <= 0 || width <= 0 || height <= 0) {
+  if (rawCount <= 0 || rawW <= 0 || rawH <= 0) {
     throw new Error('GIF contains no decodable frames');
   }
+  if (rawW > 8192 || rawH > 8192 || rawW * rawH > 25_000_000) {
+    throw new Error(`GIF dimensions too large (${rawW}×${rawH})`);
+  }
 
-  const totalPixels = width * height * 4;
+  const downscale = Math.max(rawW, rawH) > maxDim ? maxDim / Math.max(rawW, rawH) : 1;
+  const outW = downscale < 1 ? Math.max(1, Math.round(rawW * downscale)) : rawW;
+  const outH = downscale < 1 ? Math.max(1, Math.round(rawH * downscale)) : rawH;
+
+  const totalPixels = rawW * rawH * 4;
   const canvasBuf = new Uint8ClampedArray(totalPixels);
   const prevBuf = new Uint8ClampedArray(totalPixels);
   const frames = [];
+
+  const downsampleNearest = (src) => {
+    if (outW === rawW && outH === rawH) return new Uint8ClampedArray(src);
+    const dst = new Uint8ClampedArray(outW * outH * 4);
+    for (let y = 0; y < outH; y++) {
+      const sy = Math.min(rawH - 1, Math.floor(((y + 0.5) * rawH) / outH));
+      const sRow = sy * rawW;
+      const dRow = y * outW;
+      for (let x = 0; x < outW; x++) {
+        const sx = Math.min(rawW - 1, Math.floor(((x + 0.5) * rawW) / outW));
+        const so = (sRow + sx) * 4;
+        const doff = (dRow + x) * 4;
+        dst[doff] = src[so];
+        dst[doff + 1] = src[so + 1];
+        dst[doff + 2] = src[so + 2];
+        dst[doff + 3] = src[so + 3];
+      }
+    }
+    return dst;
+  };
 
   const frameLimit = Math.min(rawCount, maxFrames);
   for (let i = 0; i < frameLimit; i++) {
@@ -39,17 +67,17 @@ export function decodeGifBuffer(bytes, opts = {}) {
     const delayCs = info.delay > 0 ? info.delay : 8;
     const delayMs = Math.max(20, Math.min(5000, delayCs * 10));
     frames.push({
-      rgba: new Uint8ClampedArray(canvasBuf),
+      rgba: downsampleNearest(canvasBuf),
       delayMs,
     });
 
     if (info.disposal === 2) {
       const x0 = Math.max(0, info.x);
       const y0 = Math.max(0, info.y);
-      const x1 = Math.min(width, info.x + info.width);
-      const y1 = Math.min(height, info.y + info.height);
+      const x1 = Math.min(rawW, info.x + info.width);
+      const y1 = Math.min(rawH, info.y + info.height);
       for (let y = y0; y < y1; y++) {
-        let rowOff = (y * width + x0) * 4;
+        let rowOff = (y * rawW + x0) * 4;
         for (let x = x0; x < x1; x++) {
           canvasBuf[rowOff] = 0;
           canvasBuf[rowOff + 1] = 0;
@@ -65,8 +93,8 @@ export function decodeGifBuffer(bytes, opts = {}) {
 
   return {
     kind: frames.length > 1 ? 'gif' : 'image',
-    width,
-    height,
+    width: outW,
+    height: outH,
     frames,
   };
 }
@@ -134,8 +162,25 @@ async function decodeVideoFile(file, opts = {}) {
 
   try {
     await new Promise((resolve, reject) => {
-      video.onloadedmetadata = () => resolve();
-      video.onerror = () => reject(new Error('Unsupported or unreadable video format'));
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error('Timed out loading video file'));
+      }, 10000);
+      const cleanup = () => {
+        clearTimeout(timer);
+        video.removeEventListener('loadeddata', onReady);
+        video.removeEventListener('error', onErr);
+      };
+      const onReady = () => {
+        cleanup();
+        resolve();
+      };
+      const onErr = () => {
+        cleanup();
+        reject(new Error('Unsupported or unreadable video format'));
+      };
+      video.addEventListener('loadeddata', onReady, { once: true });
+      video.addEventListener('error', onErr, { once: true });
     });
 
     const rawW = video.videoWidth || 640;
@@ -157,14 +202,30 @@ async function decodeVideoFile(file, opts = {}) {
     const frames = [];
     for (let i = 0; i < frameCount; i++) {
       const t = Math.min(Math.max(0, duration - 0.01), (i / frameCount) * duration);
-      await new Promise((resolve) => {
-        const onSeeked = () => {
-          video.removeEventListener('seeked', onSeeked);
-          resolve();
-        };
-        video.addEventListener('seeked', onSeeked, { once: true });
-        video.currentTime = t;
-      });
+      if (Math.abs(video.currentTime - t) > 0.002 || video.readyState < 2) {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            cleanup();
+            resolve(); // degrade gracefully instead of hanging forever
+          }, 3000);
+          const cleanup = () => {
+            clearTimeout(timer);
+            video.removeEventListener('seeked', onSeeked);
+            video.removeEventListener('error', onErr);
+          };
+          const onSeeked = () => {
+            cleanup();
+            resolve();
+          };
+          const onErr = () => {
+            cleanup();
+            reject(new Error('Video decoding failed while seeking'));
+          };
+          video.addEventListener('seeked', onSeeked, { once: true });
+          video.addEventListener('error', onErr, { once: true });
+          video.currentTime = t;
+        });
+      }
       ctx.drawImage(video, 0, 0, width, height);
       const data = ctx.getImageData(0, 0, width, height).data;
       frames.push({ rgba: new Uint8ClampedArray(data), delayMs });

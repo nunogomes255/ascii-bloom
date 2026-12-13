@@ -123,6 +123,76 @@ export function encodeRgbaFramesToGif(rgbaFrames, width, height, opts = {}) {
 }
 
 /**
+ * Streaming, UI-yielding GIF encoder that never retains all full-resolution RGBA frames in RAM.
+ * Renders up to 8 evenly spaced keyframes to build the global palette, then streams each frame
+ * through `applyPalette` + LZW yielding regularly so the browser never freezes or OOMs.
+ */
+export async function encodeFramesToGifStreaming(frameCount, renderFrameRgbaAt, width, height, opts = {}) {
+  if (!frameCount || frameCount <= 0) {
+    throw new Error('encodeFramesToGifStreaming requires at least one frame');
+  }
+  const delayMs = opts.delayMs ?? 67;
+  const maxColors = Math.max(16, Math.min(256, opts.maxColors ?? 80));
+  const yieldTick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  const keyCount = Math.min(frameCount, 8);
+  const pixelCount = width * height;
+  const stride = pixelCount > 60000 ? 3 : 2;
+  const perFrameSamples = Math.ceil(pixelCount / stride);
+  const sampleBuf = new Uint8Array(keyCount * perFrameSamples * 4);
+
+  let writePos = 0;
+  for (let k = 0; k < keyCount; k++) {
+    const frameIdx = Math.floor((k / keyCount) * frameCount);
+    const src = await renderFrameRgbaAt(frameIdx);
+    for (let p = 0; p < pixelCount; p += stride) {
+      const si = p * 4;
+      sampleBuf[writePos++] = src[si];
+      sampleBuf[writePos++] = src[si + 1];
+      sampleBuf[writePos++] = src[si + 2];
+      sampleBuf[writePos++] = 255;
+    }
+    if (opts.onProgress) {
+      opts.onProgress(0.04 + ((k + 1) / keyCount) * 0.14, `Sampling palette ${k + 1}/${keyCount}...`);
+    }
+    await yieldTick();
+  }
+
+  if (opts.onProgress) opts.onProgress(0.2, 'Quantizing palette...');
+  await yieldTick();
+  const palette = quantize(sampleBuf.subarray(0, writePos).slice(), maxColors, { format: 'rgb565' });
+  const gif = GIFEncoder();
+
+  for (let i = 0; i < frameCount; i++) {
+    const rgba = await renderFrameRgbaAt(i);
+    const tightRgba =
+      rgba.byteOffset === 0 && rgba.byteLength === rgba.buffer.byteLength
+        ? rgba
+        : rgba.slice();
+    const index = applyPalette(tightRgba, palette, 'rgb565');
+
+    if (i === 0) {
+      gif.writeFrame(index, width, height, {
+        palette,
+        delay: delayMs,
+        repeat: 0,
+      });
+    } else {
+      gif.writeFrame(index, width, height, {
+        delay: delayMs,
+      });
+    }
+    if (opts.onProgress && (i % 2 === 0 || i === frameCount - 1)) {
+      opts.onProgress(0.22 + ((i + 1) / frameCount) * 0.76, `Encoding GIF ${i + 1}/${frameCount}...`);
+    }
+    if (i % 2 === 1) await yieldTick();
+  }
+
+  gif.finish();
+  return gif.bytes();
+}
+
+/**
  * Render and export a seamless compact looping GIF from the current studio state.
  */
 export async function exportGif(state, startYaw = 0, startPitch = null, onProgress = null) {
@@ -248,11 +318,16 @@ export function exportPng(state, yaw = 0, pitch = null) {
   });
 
   const filename = `ascii-${state.species}.png`;
-  offCanvas.toBlob((blob) => {
-    if (blob) triggerDownload(blob, filename);
-  }, 'image/png');
-
-  return { filename };
+  return new Promise((resolve, reject) => {
+    offCanvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error('Failed to encode PNG'));
+        return;
+      }
+      triggerDownload(blob, filename);
+      resolve({ filename });
+    }, 'image/png');
+  });
 }
 
 /**
@@ -380,11 +455,16 @@ export function exportWallpaper(state, yaw = 0, pitch = null) {
   );
 
   const filename = `ascii-${state.species}-wallpaper-${width}x${height}.png`;
-  offCanvas.toBlob((blob) => {
-    if (blob) triggerDownload(blob, filename);
-  }, 'image/png');
-
-  return { filename, width, height };
+  return new Promise((resolve, reject) => {
+    offCanvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error('Failed to encode wallpaper PNG'));
+        return;
+      }
+      triggerDownload(blob, filename);
+      resolve({ filename, width, height });
+    }, 'image/png');
+  });
 }
 
 /**

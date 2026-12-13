@@ -7,9 +7,9 @@
  * - Plain Unicode Text (.txt & clipboard)
  */
 
+import { GIFEncoder, quantize, applyPalette } from '../vendor/gifenc.esm.js';
 import { Muxer, ArrayBufferTarget } from '../vendor/mp4-muxer.mjs';
 import {
-  encodeRgbaFramesToGif,
   MP4_H264_CODEC_CANDIDATES,
   isValidMp4Buffer,
 } from '../exporter.js';
@@ -21,6 +21,12 @@ import {
   resolveBgColor,
   MONO_FONT_STACK,
 } from './renderer.js';
+import {
+  getBloomTimelineSpec,
+  evaluateBloomPhase,
+  bakeBloomLayers,
+  drawBloomFrameToCanvas,
+} from './colorBloom.js';
 
 function maskFrameRgbaIfNeeded(rgba, width, height, state, mask) {
   if (
@@ -39,6 +45,73 @@ function maskFrameRgbaIfNeeded(rgba, width, height, state, mask) {
 
 function nextTick() {
   return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * Streaming, UI-yielding GIF encoder that never retains all full-resolution RGBA frames in RAM.
+ */
+export async function encodeFramesToGifStreaming(frameCount, renderFrameRgbaAt, width, height, opts = {}) {
+  if (!frameCount || frameCount <= 0) {
+    throw new Error('encodeFramesToGifStreaming requires at least one frame');
+  }
+  const delayMs = opts.delayMs ?? 67;
+  const maxColors = Math.max(16, Math.min(256, opts.maxColors ?? 80));
+
+  const keyCount = Math.min(frameCount, 8);
+  const pixelCount = width * height;
+  const stride = pixelCount > 60000 ? 3 : 2;
+  const perFrameSamples = Math.ceil(pixelCount / stride);
+  const sampleBuf = new Uint8Array(keyCount * perFrameSamples * 4);
+
+  let writePos = 0;
+  for (let k = 0; k < keyCount; k++) {
+    const frameIdx = Math.floor((k / keyCount) * frameCount);
+    const src = await renderFrameRgbaAt(frameIdx);
+    for (let p = 0; p < pixelCount; p += stride) {
+      const si = p * 4;
+      sampleBuf[writePos++] = src[si];
+      sampleBuf[writePos++] = src[si + 1];
+      sampleBuf[writePos++] = src[si + 2];
+      sampleBuf[writePos++] = 255;
+    }
+    if (opts.onProgress) {
+      opts.onProgress(0.04 + ((k + 1) / keyCount) * 0.14, `Sampling palette ${k + 1}/${keyCount}...`);
+    }
+    await nextTick();
+  }
+
+  if (opts.onProgress) opts.onProgress(0.2, 'Quantizing palette...');
+  await nextTick();
+  const palette = quantize(sampleBuf.subarray(0, writePos).slice(), maxColors, { format: 'rgb565' });
+  const gif = GIFEncoder();
+
+  for (let i = 0; i < frameCount; i++) {
+    const rgba = await renderFrameRgbaAt(i);
+    const tightRgba =
+      rgba.byteOffset === 0 && rgba.byteLength === rgba.buffer.byteLength
+        ? rgba
+        : rgba.slice();
+    const index = applyPalette(tightRgba, palette, 'rgb565');
+
+    if (i === 0) {
+      gif.writeFrame(index, width, height, {
+        palette,
+        delay: delayMs,
+        repeat: 0,
+      });
+    } else {
+      gif.writeFrame(index, width, height, {
+        delay: delayMs,
+      });
+    }
+    if (opts.onProgress && (i % 2 === 0 || i === frameCount - 1)) {
+      opts.onProgress(0.22 + ((i + 1) / frameCount) * 0.76, `Encoding GIF ${i + 1}/${frameCount}...`);
+    }
+    if (i % 2 === 1) await nextTick();
+  }
+
+  gif.finish();
+  return gif.bytes();
 }
 
 function triggerDownload(blob, filename) {
@@ -96,25 +169,40 @@ export function exportConvertedPng(media, frameIndex, state, opts = {}) {
   const width = dims.width * scale;
   const height = dims.height * scale;
 
-  const frame = media.frames[Math.min(frameIndex, media.frames.length - 1)];
-  const maskedRgba = maskFrameRgbaIfNeeded(frame.rgba, media.width, media.height, state, opts.mask);
-  const grid = convertFrameToAscii(maskedRgba, media.width, media.height, state, {
-    cellAspect: opts.cellAspect,
-    autoBounds: opts.autoBounds,
-  });
-
+  const srcIdx = media.frames.length <= 1 ? 0 : Math.min(frameIndex, media.frames.length - 1);
+  const frame = media.frames[srcIdx];
   const srcCanvas = rgbaFrameToCanvas(frame.rgba, media.width, media.height);
   const outCanvas = document.createElement('canvas');
   outCanvas.width = width;
   outCanvas.height = height;
   const ctx = outCanvas.getContext('2d');
 
-  renderCompositeFrame(ctx, width, height, grid, srcCanvas, state, {
-    transparentBg: Boolean(state.exportTransparent),
-    mask: opts.mask,
-  });
+  if (state.bloomEnabled && opts.bloom) {
+    const spec = getBloomTimelineSpec(state);
+    const bIdx = Math.max(0, Math.min(spec.frameCount - 1, opts.bloom.frameIndex ?? frameIndex));
+    const phase = evaluateBloomPhase((bIdx * spec.delayMs) / 1000, state);
+    const layers = bakeBloomLayers(width, height, frame.rgba, media.width, media.height, srcCanvas, state, {
+      cellAspect: opts.cellAspect,
+      autoBounds: opts.autoBounds,
+      mask: opts.mask,
+      transparentBg: Boolean(state.exportTransparent),
+    });
+    const scratch = document.createElement('canvas');
+    drawBloomFrameToCanvas(ctx, width, height, layers, opts.bloom.arrival, phase, state, opts.bloom.seeds, scratch);
+  } else {
+    const maskedRgba = maskFrameRgbaIfNeeded(frame.rgba, media.width, media.height, state, opts.mask);
+    const grid = convertFrameToAscii(maskedRgba, media.width, media.height, state, {
+      cellAspect: opts.cellAspect,
+      autoBounds: opts.autoBounds,
+    });
 
-  const filename = `${baseStem(media.name)}-ascii.png`;
+    renderCompositeFrame(ctx, width, height, grid, srcCanvas, state, {
+      transparentBg: Boolean(state.exportTransparent),
+      mask: opts.mask,
+    });
+  }
+
+  const filename = `${baseStem(media.name)}-${state.bloomEnabled ? 'bloom' : 'ascii'}.png`;
   return new Promise((resolve, reject) => {
     outCanvas.toBlob((blob) => {
       if (!blob) {
@@ -140,23 +228,38 @@ export async function copyConvertedPng(media, frameIndex, state, opts = {}) {
   const width = dims.width * scale;
   const height = dims.height * scale;
 
-  const frame = media.frames[Math.min(frameIndex, media.frames.length - 1)];
-  const maskedRgba = maskFrameRgbaIfNeeded(frame.rgba, media.width, media.height, state, opts.mask);
-  const grid = convertFrameToAscii(maskedRgba, media.width, media.height, state, {
-    cellAspect: opts.cellAspect,
-    autoBounds: opts.autoBounds,
-  });
-
+  const srcIdx = media.frames.length <= 1 ? 0 : Math.min(frameIndex, media.frames.length - 1);
+  const frame = media.frames[srcIdx];
   const srcCanvas = rgbaFrameToCanvas(frame.rgba, media.width, media.height);
   const outCanvas = document.createElement('canvas');
   outCanvas.width = width;
   outCanvas.height = height;
   const ctx = outCanvas.getContext('2d');
 
-  renderCompositeFrame(ctx, width, height, grid, srcCanvas, state, {
-    transparentBg: Boolean(state.exportTransparent),
-    mask: opts.mask,
-  });
+  if (state.bloomEnabled && opts.bloom) {
+    const spec = getBloomTimelineSpec(state);
+    const bIdx = Math.max(0, Math.min(spec.frameCount - 1, opts.bloom.frameIndex ?? frameIndex));
+    const phase = evaluateBloomPhase((bIdx * spec.delayMs) / 1000, state);
+    const layers = bakeBloomLayers(width, height, frame.rgba, media.width, media.height, srcCanvas, state, {
+      cellAspect: opts.cellAspect,
+      autoBounds: opts.autoBounds,
+      mask: opts.mask,
+      transparentBg: Boolean(state.exportTransparent),
+    });
+    const scratch = document.createElement('canvas');
+    drawBloomFrameToCanvas(ctx, width, height, layers, opts.bloom.arrival, phase, state, opts.bloom.seeds, scratch);
+  } else {
+    const maskedRgba = maskFrameRgbaIfNeeded(frame.rgba, media.width, media.height, state, opts.mask);
+    const grid = convertFrameToAscii(maskedRgba, media.width, media.height, state, {
+      cellAspect: opts.cellAspect,
+      autoBounds: opts.autoBounds,
+    });
+
+    renderCompositeFrame(ctx, width, height, grid, srcCanvas, state, {
+      transparentBg: Boolean(state.exportTransparent),
+      mask: opts.mask,
+    });
+  }
 
   const blob = await new Promise((resolve, reject) => {
     outCanvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Failed to encode PNG'))), 'image/png');
@@ -166,12 +269,19 @@ export async function copyConvertedPng(media, frameIndex, state, opts = {}) {
 }
 
 /**
- * Export compact animated (or single-frame) GIF using vendored gifenc global palette quantization.
+ * Export compact animated (or single-frame) GIF using streaming global palette quantization
+ * (prevents OOM on long Color Bloom exports and keeps the UI responsive).
  */
 export async function exportConvertedGif(media, state, opts = {}, onProgress = null) {
-  const dims = computeExportDimensions(media.width, media.height, state.exportGifScale);
+  // Cap GIF 1x at 960px to keep GIF file sizes and memory bounded on large phone photos
+  const gifScaleSetting =
+    state.exportGifScale === '1x'
+      ? String(Math.min(960, Math.max(media.width, media.height)))
+      : state.exportGifScale;
+  const dims = computeExportDimensions(media.width, media.height, gifScaleSetting);
   const { width, height } = dims;
-  const stepped = selectSteppedFrames(media.frames, state.frameStep);
+  const step = Math.max(1, Math.round(state.frameStep || 1));
+  const stepped = selectSteppedFrames(media.frames, step);
   const rate = Math.max(0.25, Math.min(2.5, state.playbackRate || 1.0));
   const avgDelayMs = Math.max(
     20,
@@ -185,44 +295,74 @@ export async function exportConvertedGif(media, state, opts = {}, onProgress = n
   outCanvas.height = height;
   const ctx = outCanvas.getContext('2d', { willReadFrequently: true });
   const srcCanvas = document.createElement('canvas');
+  const maxColors = Math.max(16, Math.min(256, Number(state.exportGifColors) || 64));
 
-  const rgbaFrames = [];
-  for (let i = 0; i < stepped.length; i++) {
-    const f = stepped[i];
-    const maskedRgba = maskFrameRgbaIfNeeded(f.rgba, media.width, media.height, state, opts.mask);
-    const grid = convertFrameToAscii(maskedRgba, media.width, media.height, state, {
-      cellAspect: opts.cellAspect,
-      autoBounds: opts.autoBounds,
-    });
-    rgbaFrameToCanvas(f.rgba, media.width, media.height, srcCanvas);
-    renderCompositeFrame(ctx, width, height, grid, srcCanvas, state, {
-      transparentBg: false,
-      mask: opts.mask,
-    });
-    rgbaFrames.push(ctx.getImageData(0, 0, width, height).data);
+  let totalFrames = stepped.length;
+  let effectiveDelayMs = avgDelayMs;
+  let renderFrameRgbaAt;
 
-    if (onProgress) {
-      onProgress(((i + 1) / stepped.length) * 0.72, `Rendering frame ${i + 1}/${stepped.length}...`);
-    }
-    if (i % 2 === 1) await nextTick();
+  if (state.bloomEnabled && opts.bloom) {
+    const spec = getBloomTimelineSpec(state);
+    effectiveDelayMs = spec.delayMs;
+    totalFrames = spec.frameCount;
+    const scratch = document.createElement('canvas');
+    const isStatic = media.frames.length === 1;
+    const layerCache = new Map();
+
+    const getLayersForSrc = (srcIdx) => {
+      let cached = layerCache.get(srcIdx);
+      if (!cached) {
+        const f = media.frames[srcIdx];
+        rgbaFrameToCanvas(f.rgba, media.width, media.height, srcCanvas);
+        cached = bakeBloomLayers(width, height, f.rgba, media.width, media.height, srcCanvas, state, {
+          cellAspect: opts.cellAspect,
+          autoBounds: opts.autoBounds,
+          mask: opts.mask,
+        });
+        if (layerCache.size > 12) layerCache.clear();
+        layerCache.set(srcIdx, cached);
+      }
+      return cached;
+    };
+
+    if (isStatic) getLayersForSrc(0);
+
+    renderFrameRgbaAt = (i) => {
+      const srcIdx = isStatic ? 0 : (i * step) % media.frames.length;
+      const layers = getLayersForSrc(srcIdx);
+      const arrival =
+        !isStatic && opts.bloom.getArrivalForSource
+          ? opts.bloom.getArrivalForSource(srcIdx)
+          : opts.bloom.arrival;
+      const phase = evaluateBloomPhase((i * spec.delayMs) / 1000, state);
+      drawBloomFrameToCanvas(ctx, width, height, layers, arrival, phase, state, opts.bloom.seeds, scratch);
+      return ctx.getImageData(0, 0, width, height).data;
+    };
+  } else {
+    renderFrameRgbaAt = (i) => {
+      const f = stepped[i];
+      const maskedRgba = maskFrameRgbaIfNeeded(f.rgba, media.width, media.height, state, opts.mask);
+      const grid = convertFrameToAscii(maskedRgba, media.width, media.height, state, {
+        cellAspect: opts.cellAspect,
+        autoBounds: opts.autoBounds,
+      });
+      rgbaFrameToCanvas(f.rgba, media.width, media.height, srcCanvas);
+      renderCompositeFrame(ctx, width, height, grid, srcCanvas, state, {
+        transparentBg: false,
+        mask: opts.mask,
+      });
+      return ctx.getImageData(0, 0, width, height).data;
+    };
   }
 
-  if (onProgress) onProgress(0.76, 'Quantizing palette...');
-  await nextTick();
-
-  const maxColors = Math.max(16, Math.min(256, Number(state.exportGifColors) || 64));
-  const bytes = encodeRgbaFramesToGif(rgbaFrames, width, height, {
-    delayMs: avgDelayMs,
+  const bytes = await encodeFramesToGifStreaming(totalFrames, renderFrameRgbaAt, width, height, {
+    delayMs: effectiveDelayMs,
     maxColors,
-    onFrameEncoded(idx, total) {
-      if (onProgress && idx % 6 === 0) {
-        onProgress(0.78 + ((idx + 1) / total) * 0.2, `Encoding GIF ${idx + 1}/${total}...`);
-      }
-    },
+    onProgress,
   });
 
   const blob = new Blob([bytes], { type: 'image/gif' });
-  const filename = `${baseStem(media.name)}-ascii-${width}x${height}.gif`;
+  const filename = `${baseStem(media.name)}-${state.bloomEnabled ? 'bloom' : 'ascii'}-${width}x${height}.gif`;
   const sizeKb = Math.max(1, Math.round(bytes.byteLength / 1024));
   triggerDownload(blob, filename);
   return { blob, filename, sizeKb, width, height };
@@ -260,19 +400,24 @@ function loadWasmH264() {
  */
 export async function exportConvertedMp4(media, state, opts = {}, onProgress = null) {
   const rawStepped = selectSteppedFrames(media.frames, state.frameStep);
-  // If static image, hold for a crisp 2-second 15 fps clip; if GIF/video, repeat short clips cleanly up to ~3s min
+  const step = Math.max(1, Math.round(state.frameStep || 1));
+  const bloomActive = Boolean(state.bloomEnabled && opts.bloom);
+  const bloomSpec = bloomActive ? getBloomTimelineSpec(state) : null;
   const rate = Math.max(0.25, Math.min(2.5, state.playbackRate || 1.0));
   const avgDelayMs = Math.max(
     33,
     Math.round(rawStepped.reduce((a, f) => a + f.delayMs / rate, 0) / rawStepped.length)
   );
-  const fps = Math.max(6, Math.min(30, Math.round(1000 / avgDelayMs)));
-  const sequence =
-    rawStepped.length === 1
+  const fps = bloomSpec ? bloomSpec.fps : Math.max(6, Math.min(30, Math.round(1000 / avgDelayMs)));
+  const sequence = bloomSpec
+    ? Array.from({ length: bloomSpec.frameCount }, (_, i) =>
+        media.frames[media.frames.length <= 1 ? 0 : (i * step) % media.frames.length]
+      )
+    : rawStepped.length === 1
       ? Array.from({ length: fps * 2 }, () => rawStepped[0])
       : rawStepped;
 
-  const targetMax = state.exportGifScale === '1x' ? 1280 : Math.min(1280, Math.max(480, Number(state.exportGifScale) || 720));
+  const targetMax = state.exportGifScale === '1x' ? 1280 : Math.min(1280, Math.max(360, Number(state.exportGifScale) || 720));
   const { width, height } = computeExportDimensions(media.width, media.height, String(targetMax));
 
   const outCanvas = document.createElement('canvas');
@@ -280,9 +425,38 @@ export async function exportConvertedMp4(media, state, opts = {}, onProgress = n
   outCanvas.height = height;
   const ctx = outCanvas.getContext('2d', { willReadFrequently: true });
   const srcCanvas = document.createElement('canvas');
+  const bloomScratch = bloomActive ? document.createElement('canvas') : null;
+  let cachedBloomLayers = null;
+  if (bloomActive && media.frames.length === 1) {
+    rgbaFrameToCanvas(media.frames[0].rgba, media.width, media.height, srcCanvas);
+    cachedBloomLayers = bakeBloomLayers(width, height, media.frames[0].rgba, media.width, media.height, srcCanvas, state, {
+      cellAspect: opts.cellAspect,
+      autoBounds: opts.autoBounds,
+      mask: opts.mask,
+    });
+  }
 
   const drawFrameAt = (index) => {
     const f = sequence[index];
+    if (bloomActive && bloomSpec) {
+      const srcIdx = media.frames.length <= 1 ? 0 : (index * step) % media.frames.length;
+      let layers = cachedBloomLayers;
+      if (!layers) {
+        rgbaFrameToCanvas(f.rgba, media.width, media.height, srcCanvas);
+        layers = bakeBloomLayers(width, height, f.rgba, media.width, media.height, srcCanvas, state, {
+          cellAspect: opts.cellAspect,
+          autoBounds: opts.autoBounds,
+          mask: opts.mask,
+        });
+      }
+      const arrival =
+        media.frames.length > 1 && opts.bloom.getArrivalForSource
+          ? opts.bloom.getArrivalForSource(srcIdx)
+          : opts.bloom.arrival;
+      const phase = evaluateBloomPhase((index * bloomSpec.delayMs) / 1000, state);
+      drawBloomFrameToCanvas(ctx, width, height, layers, arrival, phase, state, opts.bloom.seeds, bloomScratch);
+      return;
+    }
     const maskedRgba = maskFrameRgbaIfNeeded(f.rgba, media.width, media.height, state, opts.mask);
     const grid = convertFrameToAscii(maskedRgba, media.width, media.height, state, {
       cellAspect: opts.cellAspect,
@@ -416,7 +590,7 @@ export async function exportConvertedMp4(media, state, opts = {}, onProgress = n
   }
 
   const blob = new Blob([mp4Bytes], { type: 'video/mp4' });
-  const filename = `${baseStem(media.name)}-ascii-${width}x${height}.mp4`;
+  const filename = `${baseStem(media.name)}-${bloomActive ? 'bloom' : 'ascii'}-${width}x${height}.mp4`;
   const sizeKb = Math.max(1, Math.round(blob.size / 1024));
   triggerDownload(blob, filename);
   return { blob, filename, sizeKb, width, height };

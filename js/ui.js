@@ -503,16 +503,26 @@ export function initUi(ctx) {
     )
   );
 
-  el.btnExportPng.addEventListener('click', () => {
-    const snap = ctx.getRenderSnapshot();
-    const res = exportPng(state, snap.yaw, snap.pitch);
-    showToast(`Saved ${res.filename}`);
+  el.btnExportPng.addEventListener('click', async () => {
+    try {
+      const snap = ctx.getRenderSnapshot();
+      const res = await exportPng(state, snap.yaw, snap.pitch);
+      showToast(`Saved ${res.filename}`);
+    } catch (err) {
+      console.error(err);
+      showToast('PNG export failed');
+    }
   });
 
-  el.btnExportWallpaper?.addEventListener('click', () => {
-    const snap = ctx.getRenderSnapshot();
-    const res = exportWallpaper(state, snap.yaw, snap.pitch);
-    showToast(`Saved wallpaper ${res.width}×${res.height}`);
+  el.btnExportWallpaper?.addEventListener('click', async () => {
+    try {
+      const snap = ctx.getRenderSnapshot();
+      const res = await exportWallpaper(state, snap.yaw, snap.pitch);
+      showToast(`Saved wallpaper ${res.width}×${res.height}`);
+    } catch (err) {
+      console.error(err);
+      showToast('Wallpaper PNG export failed');
+    }
   });
 
   el.btnExportWallpaperVideo?.addEventListener('click', () =>

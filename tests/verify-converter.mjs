@@ -12,6 +12,7 @@ import {
   VALID_COLOR_MODES,
   VALID_GIF_SCALES,
   resolveActiveCharset,
+  brushRadiusFrac,
 } from '../js/converter/state.js';
 import { decodeGifBuffer, createStarterSample } from '../js/converter/mediaDecoder.js';
 import { computeGlobalAutoContrastBounds } from '../js/converter/preprocess.js';
@@ -23,9 +24,10 @@ import {
 import {
   computeExportDimensions,
   buildAsciiSvg,
+  encodeFramesToGifStreaming,
 } from '../js/converter/exporter.js';
 import { HistoryStack } from '../js/converter/history.js';
-import { applyWheelStep, applyKeyShortcut } from '../js/converter/shortcuts.js';
+import { applyWheelStep, applyKeyShortcut, stepBrushSize } from '../js/converter/shortcuts.js';
 import {
   magicWandFloodFill,
   rasterizePolygonMask,
@@ -39,6 +41,16 @@ import {
   combineConsensusMatte,
   refineMatteAlpha,
 } from '../js/converter/matteRefine.js';
+import {
+  FlowMap,
+  VALID_BLOOM_SPREADS,
+  VALID_BLOOM_EDGES,
+  getBloomTimelineSpec,
+  evaluateBloomPhase,
+  invertBloomEasing,
+  computeBloomArrivalField,
+  compositeBloomBuffers,
+} from '../js/converter/colorBloom.js';
 import { pickSamMaskIndex } from '../js/converter/bgRemover.js';
 import { encodeRgbaFramesToGif } from '../js/exporter.js';
 
@@ -336,10 +348,16 @@ test('HistoryStack supports labeled entries, bounded undo/redo, jumpTo, and clea
 test('Wheel and keyboard shortcuts adjust brush, columns, contrast, blend, engines, and tools with clamping', () => {
   const st = createConverterState({ cols: 100, maskBrush: 28, contrast: 1.05, photoBlend: 0 });
 
-  // Scroll up increases brush size; clamps cleanly at 6..80
+  // Scroll up increases brush size with adaptive stepping (28 -> 30 -> 32 -> 36) and fine 1..12 precision
   const w1 = applyWheelStep(st, { deltaY: -100 });
-  assert.equal(st.maskBrush, 32);
+  assert.equal(st.maskBrush, 30);
   assert.equal(w1.gridDirty, false);
+  assert.equal(stepBrushSize(12, -1), 11);
+  assert.equal(stepBrushSize(11, 1), 12);
+  assert.equal(stepBrushSize(2, -1), 1);
+  assert.equal(stepBrushSize(1, -1), 1);
+  assert.equal(stepBrushSize(100, 1), 100);
+  assert.ok(brushRadiusFrac(1) <= 0.0025, `Minimum brush radius should be micro-fine, got ${brushRadiusFrac(1)}`);
 
   // Alt+Scroll up increases columns
   const w2 = applyWheelStep(st, { deltaY: -100, altKey: true });
@@ -368,9 +386,9 @@ test('Wheel and keyboard shortcuts adjust brush, columns, contrast, blend, engin
   assert.equal(st.engine, 'braille');
 
   applyKeyShortcut(st, { key: ']' });
-  assert.equal(st.maskBrush, 36);
-  applyKeyShortcut(st, { key: '[' });
   assert.equal(st.maskBrush, 32);
+  applyKeyShortcut(st, { key: '[' });
+  assert.equal(st.maskBrush, 30);
 
   applyKeyShortcut(st, { key: '=' });
   assert.equal(st.cols, 110);
@@ -403,6 +421,10 @@ test('Wheel and keyboard shortcuts adjust brush, columns, contrast, blend, engin
   assert.deepEqual(applyKeyShortcut(st, { key: 'z' }), { type: 'cycle-zoom' });
   assert.deepEqual(applyKeyShortcut(st, { key: '0' }), { type: 'reset-zoom' });
   assert.deepEqual(applyKeyShortcut(st, { key: '?' }), { type: 'toggle-keys' });
+  const tAct = applyKeyShortcut(st, { key: 't' });
+  assert.equal(tAct.type, 'bloom-touch');
+  assert.equal(st.bloomEnabled, true);
+  assert.equal(st.bloomTool, 'touch');
 
   // Verify every style preset produces valid engine, colorMode, and non-empty ASCII grid
   const sample = createStarterSample(96, 96, 1);
@@ -529,4 +551,189 @@ test('Matte refinement (Guided Filter, Consensus fusion, Cutoff/Expand/Feather) 
   const refined = refineMatteAlpha(fine, w, h, { edgeSnap: true, cutoff: 20, expand: -1, feather: 1 }, guide);
   assert.equal(refined.length, w * h);
   assert.ok(refined[20 * w + 20] > 220);
+});
+
+test('Color Bloom arrival field: all 5 spread modes, object-hugging, SAM priority object, FlowMap, and 4 edge styles', () => {
+  // Synthetic 128x128 scene: bright crimson vertical bar (x in [24..64], y in [20..108]) on deep dark navy background
+  const w = 128;
+  const h = 128;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const inObj = x >= 24 && x <= 64 && y >= 20 && y <= 108;
+      const o = (y * w + x) * 4;
+      rgba[o] = inObj ? 235 : 14;
+      rgba[o + 1] = inObj ? 45 : 22;
+      rgba[o + 2] = inObj ? 60 : 40;
+      rgba[o + 3] = 255;
+    }
+  }
+
+  // Seed inside the crimson object near its right edge (x = 58, y = 64)
+  const seeds = [{ type: 'point', nx: 58 / 128, ny: 64 / 128 }];
+
+  // 1. All 5 spread modes return normalized finite [0..1] fields and seedColors
+  for (const spread of VALID_BLOOM_SPREADS) {
+    const res = computeBloomArrivalField(rgba, w, h, seeds, { spread, hugStrength: 80 });
+    assert.ok(res && res.field.length === res.width * res.height, `Failed spread ${spread}`);
+    assert.equal(res.seedColors.length, 1);
+    let minV = Infinity;
+    let maxV = -Infinity;
+    for (let i = 0; i < res.field.length; i++) {
+      const v = res.field[i];
+      assert.ok(Number.isFinite(v) && v >= 0 && v <= 1, `Out of bounds arrival ${v} in ${spread}`);
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    assert.ok(minV <= 0.01 && maxV >= 0.95, `Spread ${spread} did not span [0..1]: ${minV}..${maxV}`);
+  }
+
+  // 2. Object-hugging proof: equidistant pixel INSIDE the crimson object (x=42, d=16px left) arrives
+  //    strictly earlier than equidistant pixel ACROSS the high-contrast border (x=74, d=16px right)
+  const objRes = computeBloomArrivalField(rgba, w, h, seeds, { spread: 'object', hugStrength: 85 });
+  const tInside = objRes.field[64 * objRes.width + 42];
+  const tOutside = objRes.field[64 * objRes.width + 74];
+  assert.ok(
+    tInside < tOutside * 0.6,
+    `Object-hugging failed: inside=${tInside.toFixed(3)} should be much smaller than across-edge=${tOutside.toFixed(3)}`
+  );
+
+  // 3. SAM Priority Object proof: marked object fills completely in [0..0.36] before outside pixels (>= 0.36)
+  const prio = new Uint8Array(w * h);
+  for (let y = 20; y <= 108; y++) {
+    for (let x = 24; x <= 64; x++) {
+      prio[y * w + x] = 255;
+    }
+  }
+  const samRes = computeBloomArrivalField(rgba, w, h, seeds, {
+    spread: 'organic-object',
+    hugStrength: 60,
+    priorityAlpha: prio,
+    priorityW: w,
+    priorityH: h,
+  });
+  const tInsideFar = samRes.field[22 * samRes.width + 26]; // far corner of priority object
+  const tOutsideNear = samRes.field[64 * samRes.width + 68]; // 4px outside priority object
+  assert.ok(tInsideFar <= 0.361, `Priority object far corner should finish <= 0.36, got ${tInsideFar}`);
+  assert.ok(tOutsideNear >= 0.359, `Outside pixel should wait >= 0.36, got ${tOutsideNear}`);
+
+  // 4. Manual FlowMap proof: painting a fast highway accelerates arrival vs a slow barrier wall
+  const flow = new FlowMap(w, h);
+  // Paint fast highway upward from seed and slow barrier downward from seed
+  flow.strokeLine(58 / 128, 64 / 128, 58 / 128, 24 / 128, 0.08, 'fast');
+  flow.strokeLine(58 / 128, 64 / 128, 58 / 128, 104 / 128, 0.08, 'slow');
+  assert.equal(flow.hasEdits, true);
+  const flowRes = computeBloomArrivalField(rgba, w, h, seeds, {
+    spread: 'object',
+    hugStrength: 40,
+    flowMap: flow,
+  });
+  const tFast = flowRes.field[26 * flowRes.width + 58];
+  const tSlow = flowRes.field[102 * flowRes.width + 58];
+  assert.ok(tFast < tSlow * 0.7, `FlowMap failed: fast=${tFast.toFixed(3)} should beat slow=${tSlow.toFixed(3)}`);
+
+  // 5. Timeline & easing phases (start pause, ignition ripple, bloom progression, end hold)
+  const bloomState = createConverterState({
+    bloomEnabled: true,
+    bloomStartPause: 0.4,
+    bloomDuration: 3.0,
+    bloomEndHold: 1.2,
+    bloomFps: 15,
+    bloomEasing: 'smooth',
+    bloomTouchRipple: true,
+  });
+  const spec = getBloomTimelineSpec(bloomState);
+  assert.equal(spec.frameCount, Math.round(4.6 * 15));
+  const phStart = evaluateBloomPhase(0.2, bloomState);
+  assert.equal(phStart.progress, 0);
+  assert.ok(phStart.rippleT > 0 && phStart.rippleT < 1, 'Ignition ripple must be active during start pause');
+  const phMid = evaluateBloomPhase(1.9, bloomState);
+  assert.ok(Math.abs(phMid.progress - 0.5) < 0.02);
+  const phEnd = evaluateBloomPhase(4.0, bloomState);
+  assert.equal(phEnd.progress, 1);
+
+  // 6. Compositor across all 4 wave edge styles + subject preservation at progress=0 & progress=1
+  const outBuf = new Uint8ClampedArray(w * h * 4);
+  const beforeBuf = new Uint8ClampedArray(w * h * 4);
+  const afterBuf = new Uint8ClampedArray(w * h * 4);
+  const sparkBuf = new Uint8ClampedArray(w * h * 4);
+  const subjectAlpha = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const o = i * 4;
+    beforeBuf[o] = 30; beforeBuf[o + 1] = 30; beforeBuf[o + 2] = 30; beforeBuf[o + 3] = 255;
+    afterBuf[o] = 220; afterBuf[o + 1] = 60; afterBuf[o + 2] = 90; afterBuf[o + 3] = 255;
+    sparkBuf[o] = 40; sparkBuf[o + 1] = 240; sparkBuf[o + 2] = 220; sparkBuf[o + 3] = 255;
+  }
+  // Subject pixel at (5, 5)
+  subjectAlpha[5 * w + 5] = 255;
+
+  for (const edgeStyle of VALID_BLOOM_EDGES) {
+    // At progress=0: background must stay 'before' (30), subject pixel (5,5) stays full-color photo (220)
+    compositeBloomBuffers(
+      outBuf,
+      w,
+      h,
+      objRes,
+      { progress: 0 },
+      { beforeBuf, afterBuf, sparkBuf, photoBuf: afterBuf, subjectAlpha },
+      { edgeStyle, edgeWidth: 0.1, revealMode: 'ascii-to-photo', keepSubject: true }
+    );
+    assert.equal(outBuf[(120 * w + 120) * 4], 30, `Unreached bg must stay beforeBuf in ${edgeStyle}`);
+    assert.equal(outBuf[(5 * w + 5) * 4], 220, `Subject pixel must stay full-color at t=0 in ${edgeStyle}`);
+
+    // At progress=1: far corner must be 100% 'after' (220)
+    compositeBloomBuffers(
+      outBuf,
+      w,
+      h,
+      objRes,
+      { progress: 1 },
+      { beforeBuf, afterBuf, sparkBuf, photoBuf: afterBuf, subjectAlpha },
+      { edgeStyle, edgeWidth: 0.1, revealMode: 'ascii-to-photo', keepSubject: true }
+    );
+    assert.equal(outBuf[(120 * w + 120) * 4], 220, `Reached bg must reach afterBuf at t=1 in ${edgeStyle}`);
+  }
+
+  // 7. invertBloomEasing round-trips all 3 easing curves within 1e-3
+  for (const easing of ['linear', 'smooth', 'swell']) {
+    const stE = createConverterState({ bloomStartPause: 0, bloomDuration: 1, bloomEndHold: 0, bloomEasing: easing });
+    for (const u of [0.1, 0.3, 0.5, 0.75, 0.92]) {
+      const p = evaluateBloomPhase(u, stE).progress;
+      const uBack = invertBloomEasing(p, easing);
+      assert.ok(Math.abs(uBack - u) < 0.002, `invertBloomEasing(${easing}) mismatch: ${u} -> ${p} -> ${uBack}`);
+    }
+  }
+
+  // 8. Transparent PNG alpha preservation in Color Bloom compositor
+  const tBefore = new Uint8ClampedArray(beforeBuf);
+  const tAfter = new Uint8ClampedArray(afterBuf);
+  tBefore[(120 * w + 120) * 4 + 3] = 0;
+  tAfter[(120 * w + 120) * 4 + 3] = 0;
+  compositeBloomBuffers(
+    outBuf,
+    w,
+    h,
+    objRes,
+    { progress: 0.5 },
+    { beforeBuf: tBefore, afterBuf: tAfter, sparkBuf, photoBuf: tAfter, subjectAlpha },
+    { edgeStyle: 'soft', edgeWidth: 0.1, revealMode: 'ascii-to-photo', keepSubject: true, transparentBg: true }
+  );
+  assert.equal(outBuf[(120 * w + 120) * 4 + 3], 0, 'Transparent background pixel must stay alpha=0');
+  assert.equal(outBuf[(5 * w + 5) * 4 + 3], 255, 'Subject pixel must remain opaque alpha=255');
+});
+
+test('Streaming GIF encoder builds valid multi-frame GIF89a without buffering all frames', async () => {
+  const sample = createStarterSample(64, 64, 6);
+  const bytes = await encodeFramesToGifStreaming(
+    sample.frames.length,
+    (i) => sample.frames[i].rgba,
+    64,
+    64,
+    { delayMs: 80, maxColors: 32 }
+  );
+  assert.ok(bytes instanceof Uint8Array && bytes.length > 200);
+  const decoded = decodeGifBuffer(bytes);
+  assert.equal(decoded.width, 64);
+  assert.equal(decoded.height, 64);
+  assert.equal(decoded.frames.length, 6);
 });

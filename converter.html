@@ -97,6 +97,7 @@
           <div class="ctrl-body">
             <div class="preset-strip" id="preset-strip" role="group" aria-label="Style presets">
               <button type="button" class="preset-btn" data-preset="photo-ascii">photo+ascii</button>
+              <button type="button" class="preset-btn" data-preset="color-bloom">color bloom</button>
               <button type="button" class="preset-btn" data-preset="crt-rgb">crt rgb</button>
               <button type="button" class="preset-btn" data-preset="braille">braille</button>
               <button type="button" class="preset-btn" data-preset="terminal">terminal</button>
@@ -256,8 +257,8 @@
                 </div>
                 <button type="button" id="btn-mask-sam" class="secondary-btn btn-full" title="Interactive Smart Click (S)">Smart Click (SAM)</button>
                 <div class="ctrl-row" id="row-mask-brush">
-                  <label for="ctrl-mask-brush">Brush size <output id="val-mask-brush">28</output></label>
-                  <input id="ctrl-mask-brush" type="range" min="6" max="80" step="2" />
+                  <label for="ctrl-mask-brush">Brush size <output id="val-mask-brush">24</output></label>
+                  <input id="ctrl-mask-brush" type="range" min="1" max="100" step="1" />
                 </div>
                 <div class="ctrl-row" id="row-wand-tol" hidden>
                   <label for="ctrl-wand-tol">Wand tolerance <output id="val-wand-tol">28</output></label>
@@ -307,6 +308,147 @@
                   <button type="button" id="btn-mask-clear" class="secondary-btn">Clear mask</button>
                 </div>
                 <span class="mask-hint" id="mask-hint">drag to brush · scroll resizes · ctrl+z undo</span>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="ctrl-section" id="sec-bloom">
+          <summary>color bloom</summary>
+          <div class="ctrl-body">
+            <label class="ctrl-check">
+              <input id="ctrl-bloom-enabled" type="checkbox" />
+              <span>Enable color bloom</span>
+            </label>
+
+            <div class="mask-panel" id="bloom-panel" hidden>
+              <div class="ctrl-row">
+                <label for="ctrl-bloom-reveal">Transition</label>
+                <select id="ctrl-bloom-reveal">
+                  <option value="ascii-to-photo">Mono ASCII → Real photo</option>
+                  <option value="ascii-to-rgb-ascii">Mono ASCII → RGB ASCII</option>
+                  <option value="bw-to-photo">B&amp;W photo → Real photo</option>
+                </select>
+              </div>
+
+              <div class="ctrl-row">
+                <label for="ctrl-bloom-spread">Spread shape</label>
+                <select id="ctrl-bloom-spread">
+                  <option value="organic-object">Organic + Object-hugging</option>
+                  <option value="organic">Organic ink bleed</option>
+                  <option value="object">Object-hugging flood</option>
+                  <option value="radial-object">Radial + Object-hugging</option>
+                  <option value="radial">Radial ripple</option>
+                </select>
+              </div>
+
+              <div class="ctrl-row-2col">
+                <div class="ctrl-row">
+                  <label for="ctrl-bloom-edge">Wave edge</label>
+                  <select id="ctrl-bloom-edge">
+                    <option value="spark">RGB-ASCII spark</option>
+                    <option value="soft">Soft fade</option>
+                    <option value="glow">Vivid glow</option>
+                    <option value="ink">Crisp ink</option>
+                  </select>
+                </div>
+                <div class="ctrl-row">
+                  <label for="ctrl-bloom-timing">Multi-touch</label>
+                  <select id="ctrl-bloom-timing">
+                    <option value="simultaneous">Simultaneous</option>
+                    <option value="staggered">Staggered</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="ctrl-row-2col">
+                <div class="ctrl-row">
+                  <label for="ctrl-bloom-edge-width">Edge width <output id="val-bloom-edge-width">0.10</output></label>
+                  <input id="ctrl-bloom-edge-width" type="range" min="0.02" max="0.28" step="0.01" />
+                </div>
+                <div class="ctrl-row" id="row-bloom-hug">
+                  <label for="ctrl-bloom-hug">Hug strength <output id="val-bloom-hug">60</output></label>
+                  <input id="ctrl-bloom-hug" type="range" min="0" max="100" step="2" />
+                </div>
+              </div>
+
+              <div class="ctrl-divider">
+                <div class="export-secondary-grid">
+                  <button type="button" id="btn-bloom-touch" class="secondary-btn" title="Click points or drag contact line (T)">Touch (T)</button>
+                  <button type="button" id="btn-bloom-sam" class="secondary-btn" title="Click touched object with SAM so it fills first">SAM object</button>
+                </div>
+                <div class="bloom-flow-grid">
+                  <button type="button" id="btn-bloom-flow-fast" class="secondary-btn" title="Paint fast color highway">Flow +</button>
+                  <button type="button" id="btn-bloom-flow-slow" class="secondary-btn" title="Paint slow color barrier">Flow -</button>
+                  <button type="button" id="btn-bloom-flow-erase" class="secondary-btn" title="Erase painted flow map">Neutral</button>
+                </div>
+                <div class="export-progress" id="bloom-ai-progress" hidden>
+                  <div class="progress-track">
+                    <div class="progress-fill" id="bloom-ai-progress-fill"></div>
+                  </div>
+                  <span id="bloom-ai-status">Loading SAM...</span>
+                </div>
+                <span class="mask-hint" id="bloom-hint">click points or drag line · right-click removes</span>
+              </div>
+
+              <div class="export-secondary-grid">
+                <button type="button" id="btn-bloom-replay" class="primary-btn">Replay bloom</button>
+                <button type="button" id="btn-bloom-clear-seeds" class="secondary-btn">Clear points</button>
+              </div>
+              <div class="export-secondary-grid">
+                <button type="button" id="btn-bloom-clear-sam" class="secondary-btn">Clear SAM obj</button>
+                <button type="button" id="btn-bloom-clear-flow" class="secondary-btn">Clear flow</button>
+              </div>
+
+              <div class="ctrl-checks-grid">
+                <label class="ctrl-check">
+                  <input id="ctrl-bloom-keep-subject" type="checkbox" />
+                  <span>Keep subject in color</span>
+                </label>
+                <label class="ctrl-check">
+                  <input id="ctrl-bloom-ripple" type="checkbox" />
+                  <span>Touch-point ripple</span>
+                </label>
+                <label class="ctrl-check">
+                  <input id="ctrl-bloom-show-flow" type="checkbox" />
+                  <span>Show flow &amp; SAM guide</span>
+                </label>
+              </div>
+
+              <div class="ctrl-divider">
+                <div class="ctrl-row-2col">
+                  <div class="ctrl-row">
+                    <label for="ctrl-bloom-pause">Start pause <output id="val-bloom-pause">0.4s</output></label>
+                    <input id="ctrl-bloom-pause" type="range" min="0" max="1.5" step="0.1" />
+                  </div>
+                  <div class="ctrl-row">
+                    <label for="ctrl-bloom-duration">Duration <output id="val-bloom-duration">3.0s</output></label>
+                    <input id="ctrl-bloom-duration" type="range" min="0.8" max="8" step="0.2" />
+                  </div>
+                </div>
+                <div class="ctrl-row-2col">
+                  <div class="ctrl-row">
+                    <label for="ctrl-bloom-hold">End hold <output id="val-bloom-hold">1.2s</output></label>
+                    <input id="ctrl-bloom-hold" type="range" min="0" max="3" step="0.2" />
+                  </div>
+                  <div class="ctrl-row">
+                    <label for="ctrl-bloom-fps">FPS</label>
+                    <select id="ctrl-bloom-fps">
+                      <option value="12">12</option>
+                      <option value="15">15</option>
+                      <option value="20">20</option>
+                      <option value="24">24</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="ctrl-row">
+                  <label for="ctrl-bloom-easing">Easing</label>
+                  <select id="ctrl-bloom-easing">
+                    <option value="smooth">Smooth ease</option>
+                    <option value="swell">Slow swell</option>
+                    <option value="linear">Linear</option>
+                  </select>
+                </div>
               </div>
             </div>
           </div>

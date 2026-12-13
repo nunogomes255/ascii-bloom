@@ -108,6 +108,43 @@ export function createConverterUI(state, handlers) {
     btnMaskClear: $('btn-mask-clear'),
     maskHint: $('mask-hint'),
 
+    secBloom: $('sec-bloom'),
+    ctrlBloomEnabled: $('ctrl-bloom-enabled'),
+    bloomPanel: $('bloom-panel'),
+    ctrlBloomReveal: $('ctrl-bloom-reveal'),
+    ctrlBloomSpread: $('ctrl-bloom-spread'),
+    ctrlBloomEdge: $('ctrl-bloom-edge'),
+    ctrlBloomTiming: $('ctrl-bloom-timing'),
+    ctrlBloomEdgeWidth: $('ctrl-bloom-edge-width'),
+    valBloomEdgeWidth: $('val-bloom-edge-width'),
+    rowBloomHug: $('row-bloom-hug'),
+    ctrlBloomHug: $('ctrl-bloom-hug'),
+    valBloomHug: $('val-bloom-hug'),
+    btnBloomTouch: $('btn-bloom-touch'),
+    btnBloomSam: $('btn-bloom-sam'),
+    btnBloomFlowFast: $('btn-bloom-flow-fast'),
+    btnBloomFlowSlow: $('btn-bloom-flow-slow'),
+    btnBloomFlowErase: $('btn-bloom-flow-erase'),
+    bloomAiProgress: $('bloom-ai-progress'),
+    bloomAiProgressFill: $('bloom-ai-progress-fill'),
+    bloomAiStatus: $('bloom-ai-status'),
+    bloomHint: $('bloom-hint'),
+    btnBloomReplay: $('btn-bloom-replay'),
+    btnBloomClearSeeds: $('btn-bloom-clear-seeds'),
+    btnBloomClearSam: $('btn-bloom-clear-sam'),
+    btnBloomClearFlow: $('btn-bloom-clear-flow'),
+    ctrlBloomKeepSubject: $('ctrl-bloom-keep-subject'),
+    ctrlBloomRipple: $('ctrl-bloom-ripple'),
+    ctrlBloomShowFlow: $('ctrl-bloom-show-flow'),
+    ctrlBloomPause: $('ctrl-bloom-pause'),
+    valBloomPause: $('val-bloom-pause'),
+    ctrlBloomDuration: $('ctrl-bloom-duration'),
+    valBloomDuration: $('val-bloom-duration'),
+    ctrlBloomHold: $('ctrl-bloom-hold'),
+    valBloomHold: $('val-bloom-hold'),
+    ctrlBloomFps: $('ctrl-bloom-fps'),
+    ctrlBloomEasing: $('ctrl-bloom-easing'),
+
     histCount: $('hist-count'),
     btnHistUndo: $('btn-hist-undo'),
     btnHistRedo: $('btn-hist-redo'),
@@ -152,9 +189,25 @@ export function createConverterUI(state, handlers) {
     els.ctrlAutoSort.checked = Boolean(state.autoSortRamp);
 
     const usesCharset = state.engine !== 'braille' && state.engine !== 'edges';
+    const isBwPhotoBloom = Boolean(state.bloomEnabled && state.bloomRevealMode === 'bw-to-photo');
     els.rowCharset.hidden = !usesCharset;
     els.rowCustomRamp.hidden = !usesCharset || state.charset !== 'custom';
     els.wrapAutoSort.hidden = !usesCharset;
+
+    els.ctrlEngine.disabled = isBwPhotoBloom;
+    els.ctrlEngine.title = isBwPhotoBloom ? 'Only used in ASCII transition modes' : '';
+    els.ctrlCharset.disabled = isBwPhotoBloom;
+    els.ctrlCharset.title = isBwPhotoBloom ? 'Only used in ASCII transition modes' : '';
+    els.ctrlCustomRamp.disabled = isBwPhotoBloom;
+    els.ctrlAutoSort.disabled = isBwPhotoBloom;
+    els.ctrlDither.disabled = isBwPhotoBloom || state.engine === 'edges';
+    els.ctrlDither.title = isBwPhotoBloom
+      ? 'Only used in ASCII transition modes'
+      : state.engine === 'edges'
+        ? 'Not used in Edges Only mode'
+        : '';
+    els.ctrlColorMode.disabled = isBwPhotoBloom;
+    els.ctrlColorMode.title = isBwPhotoBloom ? 'Only used in ASCII transition modes' : '';
 
     els.rowShapeContrast.hidden = state.engine !== 'shape6d';
     els.ctrlShapeContrast.value = String(state.shapeContrast);
@@ -198,13 +251,15 @@ export function createConverterUI(state, handlers) {
 
     els.ctrlMaskEnabled.checked = Boolean(state.maskEnabled);
     els.maskPanel.hidden = !state.maskEnabled;
-    els.stage.classList.toggle('mask-cursor', Boolean(state.maskEnabled));
+    const bloomToolActive = Boolean(state.bloomEnabled && state.bloomTool && state.bloomTool !== 'none');
+    els.stage.classList.toggle('mask-cursor', Boolean(state.maskEnabled && !bloomToolActive));
+    els.stage.classList.toggle('bloom-cursor', bloomToolActive);
     els.ctrlMaskMode.value = state.maskMode;
-    els.btnMaskPaint.classList.toggle('active-tool', state.maskTool === 'paint');
-    els.btnMaskErase.classList.toggle('active-tool', state.maskTool === 'erase');
-    els.btnMaskLasso.classList.toggle('active-tool', state.maskTool === 'lasso');
-    els.btnMaskWand.classList.toggle('active-tool', state.maskTool === 'wand');
-    els.btnMaskSam.classList.toggle('active-tool', state.maskTool === 'sam');
+    els.btnMaskPaint.classList.toggle('active-tool', !bloomToolActive && state.maskTool === 'paint');
+    els.btnMaskErase.classList.toggle('active-tool', !bloomToolActive && state.maskTool === 'erase');
+    els.btnMaskLasso.classList.toggle('active-tool', !bloomToolActive && state.maskTool === 'lasso');
+    els.btnMaskWand.classList.toggle('active-tool', !bloomToolActive && state.maskTool === 'wand');
+    els.btnMaskSam.classList.toggle('active-tool', !bloomToolActive && state.maskTool === 'sam');
 
     const isBrushTool = state.maskTool === 'paint' || state.maskTool === 'erase';
     els.rowMaskBrush.hidden = !isBrushTool;
@@ -231,6 +286,50 @@ export function createConverterUI(state, handlers) {
       sam: 'left-click + subject · right-click / alt - bg',
     };
     els.maskHint.textContent = toolHints[state.maskTool] || toolHints.paint;
+
+    // Color Bloom controls
+    els.ctrlBloomEnabled.checked = Boolean(state.bloomEnabled);
+    els.bloomPanel.hidden = !state.bloomEnabled;
+    els.ctrlBloomReveal.value = state.bloomRevealMode;
+    els.ctrlBloomSpread.value = state.bloomSpread;
+    els.ctrlBloomEdge.value = state.bloomEdgeStyle;
+    els.ctrlBloomTiming.value = state.bloomTiming;
+    els.ctrlBloomEdgeWidth.value = String(state.bloomEdgeWidth);
+    els.valBloomEdgeWidth.textContent = Number(state.bloomEdgeWidth).toFixed(2);
+    const usesHug =
+      state.bloomSpread === 'object' ||
+      state.bloomSpread === 'organic-object' ||
+      state.bloomSpread === 'radial-object';
+    els.rowBloomHug.hidden = !usesHug;
+    els.ctrlBloomHug.value = String(state.bloomHugStrength);
+    els.valBloomHug.textContent = String(state.bloomHugStrength);
+
+    els.btnBloomTouch.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'touch');
+    els.btnBloomSam.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'sam');
+    els.btnBloomFlowFast.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'flow-fast');
+    els.btnBloomFlowSlow.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'flow-slow');
+    els.btnBloomFlowErase.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'flow-erase');
+
+    const bloomHints = {
+      touch: 'click points or drag touch line · right-click removes',
+      sam: 'left-click object to fill first · right-click excludes',
+      'flow-fast': 'drag fast color highway (cyan) · scroll resizes',
+      'flow-slow': 'drag slow barrier wall (amber) · scroll resizes',
+      'flow-erase': 'drag to erase painted flow back to neutral',
+      none: 'pick Touch, SAM object, or Flow brush to edit bloom',
+    };
+    els.bloomHint.textContent = bloomHints[state.bloomTool] || bloomHints.touch;
+
+    els.ctrlBloomKeepSubject.checked = Boolean(state.bloomKeepSubject);
+    els.ctrlBloomRipple.checked = Boolean(state.bloomTouchRipple);
+    els.ctrlBloomPause.value = String(state.bloomStartPause);
+    els.valBloomPause.textContent = `${Number(state.bloomStartPause).toFixed(1)}s`;
+    els.ctrlBloomDuration.value = String(state.bloomDuration);
+    els.valBloomDuration.textContent = `${Number(state.bloomDuration).toFixed(1)}s`;
+    els.ctrlBloomHold.value = String(state.bloomEndHold);
+    els.valBloomHold.textContent = `${Number(state.bloomEndHold).toFixed(1)}s`;
+    els.ctrlBloomFps.value = String(state.bloomFps);
+    els.ctrlBloomEasing.value = state.bloomEasing;
 
     els.ctrlExportScale.value = String(state.exportGifScale);
     els.ctrlExportColors.value = String(state.exportGifColors);
@@ -288,6 +387,23 @@ export function createConverterUI(state, handlers) {
     els.ctrlMaskOverlay.checked = Boolean(active);
   }
 
+  function setBloomFlowOverlay(active) {
+    els.ctrlBloomShowFlow.checked = Boolean(active);
+  }
+
+  function openBloomSection() {
+    if (els.secBloom) els.secBloom.open = true;
+  }
+
+  function setTimelineFrames(frameCount, hasMediaAnim = false) {
+    const isAnim = frameCount > 1;
+    els.convTimeline.hidden = !isAnim;
+    els.btnPlay.hidden = !isAnim;
+    els.rowAnimControls.hidden = !hasMediaAnim;
+    els.stage.classList.toggle('static-media', !isAnim);
+    els.ctrlFrameScrub.max = String(Math.max(0, frameCount - 1));
+  }
+
   function setUndoState(canUndo, canRedo = false) {
     els.btnUndo.disabled = !canUndo;
     els.btnHistUndo.disabled = !canUndo;
@@ -335,10 +451,17 @@ export function createConverterUI(state, handlers) {
   }
 
   function setAiProgress(visible, fraction = 0, label = '') {
+    const pct = `${Math.round(Math.max(0, Math.min(1, fraction)) * 100)}%`;
     els.aiProgress.hidden = !visible;
-    els.aiProgressFill.style.width = `${Math.round(Math.max(0, Math.min(1, fraction)) * 100)}%`;
+    els.aiProgressFill.style.width = pct;
     if (label) els.aiStatus.textContent = label;
     els.btnAutoBg.disabled = visible;
+    if (els.bloomAiProgress) {
+      els.bloomAiProgress.hidden = !visible;
+      els.bloomAiProgressFill.style.width = pct;
+      if (label) els.bloomAiStatus.textContent = label;
+      els.btnBloomSam.disabled = visible;
+    }
   }
 
   function setExportProgress(visible, fraction = 0, label = '') {
@@ -358,14 +481,17 @@ export function createConverterUI(state, handlers) {
   }
 
   // Bind range helper (live preview on input, single labeled undo commit on change)
-  const bindRange = (el, key, parse, onMutate, labelFn) => {
+  const bindRange = (el, key, parse, onMutate, labelFn, commitFn = null) => {
     el.addEventListener('input', () => {
+      const prevVal = state[key];
       state[key] = parse(el.value);
       syncFromState();
-      onMutate();
+      onMutate(prevVal);
     });
     el.addEventListener('change', () => {
-      handlers.onCommitHistory(labelFn ? labelFn(state[key]) : key);
+      const lbl = labelFn ? labelFn(state[key]) : key;
+      if (commitFn) commitFn(lbl);
+      else handlers.onCommitHistory(lbl);
     });
   };
 
@@ -499,7 +625,7 @@ export function createConverterUI(state, handlers) {
 
   els.ctrlBgColor.addEventListener('input', () => {
     state.bgColor = els.ctrlBgColor.value;
-    handlers.onRenderOnly();
+    handlers.onBloomLayersChange();
   });
   els.ctrlBgColor.addEventListener('change', () => {
     handlers.onCommitHistory(`Bg: ${state.bgColor}`);
@@ -521,23 +647,33 @@ export function createConverterUI(state, handlers) {
   });
   els.btnMaskPaint.addEventListener('click', () => {
     state.maskTool = 'paint';
+    state.bloomTool = 'none';
     syncFromState();
+    handlers.onRenderOnly();
   });
   els.btnMaskErase.addEventListener('click', () => {
     state.maskTool = 'erase';
+    state.bloomTool = 'none';
     syncFromState();
+    handlers.onRenderOnly();
   });
   els.btnMaskLasso.addEventListener('click', () => {
     state.maskTool = 'lasso';
+    state.bloomTool = 'none';
     syncFromState();
+    handlers.onRenderOnly();
   });
   els.btnMaskWand.addEventListener('click', () => {
     state.maskTool = 'wand';
+    state.bloomTool = 'none';
     syncFromState();
+    handlers.onRenderOnly();
   });
   els.btnMaskSam.addEventListener('click', () => {
     state.maskTool = 'sam';
+    state.bloomTool = 'none';
     syncFromState();
+    handlers.onRenderOnly();
   });
   bindRange(els.ctrlMaskBrush, 'maskBrush', (v) => parseInt(v, 10), () => handlers.onRenderOnly(), (v) => `Brush: ${v}`);
   bindRange(els.ctrlWandTol, 'wandTolerance', (v) => parseInt(v, 10), () => {}, (v) => `Wand tol: ${v}`);
@@ -546,19 +682,151 @@ export function createConverterUI(state, handlers) {
     handlers.onCommitHistory(`AI model: ${state.aiModel}`);
   });
   els.btnAutoBg.addEventListener('click', () => handlers.onAutoRemoveBg());
-  bindRange(els.ctrlMaskCutoff, 'maskCutoff', (v) => parseInt(v, 10), () => handlers.onRefineMatte(), (v) => `Cutoff: ${v}`);
-  bindRange(els.ctrlMaskExpand, 'maskExpand', (v) => parseInt(v, 10), () => handlers.onRefineMatte(), (v) => `Edge: ${v}`);
-  bindRange(els.ctrlMaskFeather, 'maskFeather', (v) => parseInt(v, 10), () => handlers.onRefineMatte(), (v) => `Feather: ${v}`);
+  bindRange(els.ctrlMaskCutoff, 'maskCutoff', (v) => parseInt(v, 10), () => handlers.onRefineMatte(), (v) => `Cutoff: ${v}`, (l) => handlers.onCommitMaskHistory(l));
+  bindRange(els.ctrlMaskExpand, 'maskExpand', (v) => parseInt(v, 10), () => handlers.onRefineMatte(), (v) => `Edge: ${v}`, (l) => handlers.onCommitMaskHistory(l));
+  bindRange(els.ctrlMaskFeather, 'maskFeather', (v) => parseInt(v, 10), () => handlers.onRefineMatte(), (v) => `Feather: ${v}`, (l) => handlers.onCommitMaskHistory(l));
   els.ctrlMaskEdgeSnap.addEventListener('change', () => {
     state.maskEdgeSnap = els.ctrlMaskEdgeSnap.checked;
     handlers.onRefineMatte();
-    handlers.onCommitHistory(`Edge snap: ${state.maskEdgeSnap ? 'on' : 'off'}`);
+    handlers.onCommitMaskHistory(`Edge snap: ${state.maskEdgeSnap ? 'on' : 'off'}`);
   });
   els.ctrlMaskOverlay.addEventListener('change', () => {
     handlers.onSetMaskOverlay(els.ctrlMaskOverlay.checked);
   });
   els.btnMaskInvert.addEventListener('click', () => handlers.onInvertMask());
   els.btnMaskClear.addEventListener('click', () => handlers.onClearMask());
+
+  // Color Bloom controls
+  els.ctrlBloomEnabled.addEventListener('change', () => {
+    state.bloomEnabled = els.ctrlBloomEnabled.checked;
+    if (state.bloomEnabled && (!state.bloomTool || state.bloomTool === 'none')) {
+      state.bloomTool = 'touch';
+    }
+    syncFromState();
+    handlers.onBloomToggle();
+    handlers.onCommitHistory(`Color bloom: ${state.bloomEnabled ? 'on' : 'off'}`);
+  });
+  els.ctrlBloomReveal.addEventListener('change', () => {
+    state.bloomRevealMode = els.ctrlBloomReveal.value;
+    syncFromState();
+    handlers.onBloomLayersChange();
+    handlers.onCommitHistory(`Bloom: ${els.ctrlBloomReveal.selectedOptions[0]?.text || state.bloomRevealMode}`);
+  });
+  els.ctrlBloomSpread.addEventListener('change', () => {
+    state.bloomSpread = els.ctrlBloomSpread.value;
+    syncFromState();
+    handlers.onBloomFieldChange(true);
+    handlers.onCommitHistory(`Spread: ${els.ctrlBloomSpread.selectedOptions[0]?.text || state.bloomSpread}`);
+  });
+  els.ctrlBloomEdge.addEventListener('change', () => {
+    state.bloomEdgeStyle = els.ctrlBloomEdge.value;
+    syncFromState();
+    handlers.onBloomEdgeChange();
+    handlers.onCommitHistory(`Wave edge: ${state.bloomEdgeStyle}`);
+  });
+  els.ctrlBloomTiming.addEventListener('change', () => {
+    state.bloomTiming = els.ctrlBloomTiming.value;
+    handlers.onBloomFieldChange(true);
+    handlers.onCommitHistory(`Multi-touch: ${state.bloomTiming}`);
+  });
+  bindRange(
+    els.ctrlBloomEdgeWidth,
+    'bloomEdgeWidth',
+    parseFloat,
+    () => handlers.onBloomEdgeChange(false),
+    (v) => `Edge width: ${v.toFixed(2)}`
+  );
+  bindRange(
+    els.ctrlBloomHug,
+    'bloomHugStrength',
+    (v) => parseInt(v, 10),
+    () => handlers.onBloomFieldChange(false),
+    (v) => `Hug strength: ${v}`
+  );
+
+  const pickBloomTool = (tool) => {
+    state.bloomEnabled = true;
+    // Clicking an already-active bloom tool toggles it off cleanly so pins/overlays hide for clean preview
+    state.bloomTool = state.bloomTool === tool ? 'none' : tool;
+    syncFromState();
+    handlers.onBloomToolChange(state.bloomTool);
+  };
+  els.btnBloomTouch.addEventListener('click', () => pickBloomTool('touch'));
+  els.btnBloomSam.addEventListener('click', () => pickBloomTool('sam'));
+  els.btnBloomFlowFast.addEventListener('click', () => pickBloomTool('flow-fast'));
+  els.btnBloomFlowSlow.addEventListener('click', () => pickBloomTool('flow-slow'));
+  els.btnBloomFlowErase.addEventListener('click', () => pickBloomTool('flow-erase'));
+
+  els.btnBloomReplay.addEventListener('click', () => handlers.onBloomReplay());
+  els.btnBloomClearSeeds.addEventListener('click', () => handlers.onBloomClearSeeds());
+  els.btnBloomClearSam.addEventListener('click', () => handlers.onBloomClearSam());
+  els.btnBloomClearFlow.addEventListener('click', () => handlers.onBloomClearFlow());
+
+  els.ctrlBloomKeepSubject.addEventListener('change', () => {
+    state.bloomKeepSubject = els.ctrlBloomKeepSubject.checked;
+    handlers.onBloomFieldChange();
+    handlers.onBloomLayersChange();
+    handlers.onCommitHistory(`Keep subject color: ${state.bloomKeepSubject ? 'on' : 'off'}`);
+  });
+  els.ctrlBloomRipple.addEventListener('change', () => {
+    state.bloomTouchRipple = els.ctrlBloomRipple.checked;
+    handlers.onBloomRippleChange();
+    handlers.onCommitHistory(`Touch ripple: ${state.bloomTouchRipple ? 'on' : 'off'}`);
+  });
+  els.ctrlBloomShowFlow.addEventListener('change', () => {
+    handlers.onSetBloomFlowOverlay(els.ctrlBloomShowFlow.checked);
+  });
+
+  const computeBloomTotalWith = (pause, dur, hold, fps) =>
+    Math.max(4, Math.round(Math.max(0.5, Number(pause) + Number(dur) + Number(hold)) * (Number(fps) || 15)));
+
+  bindRange(
+    els.ctrlBloomPause,
+    'bloomStartPause',
+    parseFloat,
+    (prevVal) =>
+      handlers.onBloomTimingChange(
+        computeBloomTotalWith(prevVal, state.bloomDuration, state.bloomEndHold, state.bloomFps)
+      ),
+    (v) => `Start pause: ${v.toFixed(1)}s`
+  );
+  bindRange(
+    els.ctrlBloomDuration,
+    'bloomDuration',
+    parseFloat,
+    (prevVal) =>
+      handlers.onBloomTimingChange(
+        computeBloomTotalWith(state.bloomStartPause, prevVal, state.bloomEndHold, state.bloomFps)
+      ),
+    (v) => `Bloom duration: ${v.toFixed(1)}s`
+  );
+  bindRange(
+    els.ctrlBloomHold,
+    'bloomEndHold',
+    parseFloat,
+    (prevVal) =>
+      handlers.onBloomTimingChange(
+        computeBloomTotalWith(state.bloomStartPause, state.bloomDuration, prevVal, state.bloomFps)
+      ),
+    (v) => `End hold: ${v.toFixed(1)}s`
+  );
+  els.ctrlBloomFps.addEventListener('change', () => {
+    const oldFps = state.bloomFps;
+    const prevTotal = computeBloomTotalWith(
+      state.bloomStartPause,
+      state.bloomDuration,
+      state.bloomEndHold,
+      oldFps
+    );
+    state.bloomFps = Number(els.ctrlBloomFps.value) || 15;
+    handlers.onBloomTimingChange(prevTotal);
+    handlers.onCommitHistory(`Bloom FPS: ${state.bloomFps}`);
+  });
+  els.ctrlBloomEasing.addEventListener('change', () => {
+    state.bloomEasing = els.ctrlBloomEasing.value;
+    handlers.onBloomEasingChange();
+    handlers.onCommitHistory(`Easing: ${state.bloomEasing}`);
+  });
 
   // Export controls
   els.ctrlExportScale.addEventListener('change', () => {
@@ -591,6 +859,9 @@ export function createConverterUI(state, handlers) {
     setCompare,
     setZoom,
     setMaskOverlay,
+    setBloomFlowOverlay,
+    openBloomSection,
+    setTimelineFrames,
     setUndoState,
     renderHistory,
     setAiProgress,

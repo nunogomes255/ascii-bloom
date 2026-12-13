@@ -39,6 +39,27 @@ export const STYLE_PRESETS = {
       maskMode: 'keep-subject',
     },
   },
+  'color-bloom': {
+    label: 'color bloom',
+    patch: {
+      engine: 'shape6d',
+      cols: 110,
+      charset: 'standard',
+      colorMode: 'gray',
+      bgColor: '#050505',
+      dither: 'bayer',
+      invert: false,
+      maskEnabled: true,
+      maskMode: 'keep-subject',
+      bloomEnabled: true,
+      bloomRevealMode: 'ascii-to-photo',
+      bloomSpread: 'organic-object',
+      bloomEdgeStyle: 'spark',
+      bloomKeepSubject: true,
+      bloomTouchRipple: true,
+      bloomTool: 'touch',
+    },
+  },
   'crt-rgb': {
     label: 'crt rgb',
     patch: {
@@ -93,6 +114,18 @@ export const STYLE_PRESETS = {
   },
 };
 
+export const BRUSH_MIN = 1;
+export const BRUSH_MAX = 100;
+
+/**
+ * Convert UI brush size (1..100) into normalized image radius fraction.
+ * 1 -> 0.002 (~2-3px diameter on a 768px mask), 100 -> 0.20 (40% diameter).
+ */
+export function brushRadiusFrac(maskBrush) {
+  const size = Math.max(BRUSH_MIN, Math.min(BRUSH_MAX, Number(maskBrush) || 24));
+  return size / 500;
+}
+
 export const DEFAULT_CONVERTER_STATE = {
   // Engine
   engine: 'shape6d',
@@ -123,13 +156,30 @@ export const DEFAULT_CONVERTER_STATE = {
   maskEnabled: false,
   maskMode: 'keep-subject', // 'keep-subject' | 'keep-only' | 'remove' | 'ascii-only'
   maskTool: 'paint', // 'paint' | 'erase' | 'lasso' | 'wand' | 'sam'
-  maskBrush: 28,
+  maskBrush: 24,
   wandTolerance: 28,
   aiModel: 'rmbg', // 'rmbg' | 'modnet' | 'consensus'
   maskCutoff: 0,
   maskExpand: 0,
   maskFeather: 1,
   maskEdgeSnap: true,
+
+  // Color Bloom ("She Gives Life Color")
+  bloomEnabled: false,
+  bloomRevealMode: 'ascii-to-photo', // 'ascii-to-photo' | 'ascii-to-rgb-ascii' | 'bw-to-photo'
+  bloomSpread: 'organic-object', // 'organic-object' | 'organic' | 'object' | 'radial-object' | 'radial'
+  bloomEdgeStyle: 'spark', // 'spark' | 'soft' | 'glow' | 'ink'
+  bloomEdgeWidth: 0.1,
+  bloomHugStrength: 60,
+  bloomTiming: 'simultaneous', // 'simultaneous' | 'staggered'
+  bloomKeepSubject: true,
+  bloomTouchRipple: true,
+  bloomEasing: 'smooth', // 'smooth' | 'swell' | 'linear'
+  bloomStartPause: 0.4,
+  bloomDuration: 3.0,
+  bloomEndHold: 1.2,
+  bloomFps: 15,
+  bloomTool: 'touch', // 'none' | 'touch' | 'sam' | 'flow-fast' | 'flow-slow' | 'flow-erase'
 
   // Playback / Media
   frameStep: 1,

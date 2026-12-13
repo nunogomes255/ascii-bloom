@@ -190,11 +190,12 @@ export class SubjectMask {
     if (!this.ctx) return;
     const x = nx * this.width;
     const y = ny * this.height;
-    const r = Math.max(2, radiusFrac * Math.min(this.width, this.height));
+    const r = Math.max(1, radiusFrac * Math.min(this.width, this.height));
 
     this.ctx.save();
     this.ctx.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
-    const grad = this.ctx.createRadialGradient(x, y, r * 0.65, x, y, r);
+    const innerFrac = r <= 3 ? 0.8 : 0.65;
+    const grad = this.ctx.createRadialGradient(x, y, r * innerFrac, x, y, r);
     grad.addColorStop(0, 'rgba(255,255,255,1)');
     grad.addColorStop(1, 'rgba(255,255,255,0)');
     this.ctx.fillStyle = grad;
@@ -209,7 +210,8 @@ export class SubjectMask {
 
   strokeLine(nx0, ny0, nx1, ny1, radiusFrac, erase = false) {
     const dist = Math.hypot((nx1 - nx0) * this.width, (ny1 - ny0) * this.height);
-    const stepPx = Math.max(2, radiusFrac * Math.min(this.width, this.height) * 0.25);
+    const r = Math.max(1, radiusFrac * Math.min(this.width, this.height));
+    const stepPx = Math.max(0.5, r * 0.25);
     const steps = Math.max(1, Math.ceil(dist / stepPx));
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
@@ -221,7 +223,7 @@ export class SubjectMask {
 /**
  * Draw an AsciiGrid onto a target 2D canvas context using 5-bit quantized RGB batching.
  */
-function paintAsciiLayer(ctx, outW, outH, grid, transparentBg, bgColor) {
+export function paintAsciiLayer(ctx, outW, outH, grid, transparentBg, bgColor) {
   if (transparentBg) {
     ctx.clearRect(0, 0, outW, outH);
   } else {

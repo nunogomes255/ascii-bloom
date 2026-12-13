@@ -5,7 +5,12 @@
  * interactive Subject Mask brushing, compare view, and multi-format export.
  */
 
-import { createConverterState, DEFAULT_CONVERTER_STATE, STYLE_PRESETS } from './state.js';
+import {
+  createConverterState,
+  DEFAULT_CONVERTER_STATE,
+  STYLE_PRESETS,
+  brushRadiusFrac,
+} from './state.js';
 import { HistoryStack } from './history.js';
 import { SHORTCUT_GROUPS, applyWheelStep, applyKeyShortcut } from './shortcuts.js';
 import { decodeMediaFile, createStarterSample } from './mediaDecoder.js';
@@ -37,6 +42,15 @@ import {
   copyConvertedText,
   downloadConvertedText,
 } from './exporter.js';
+import {
+  FlowMap,
+  getBloomTimelineSpec,
+  evaluateBloomPhase,
+  computeBloomArrivalField,
+  bakeBloomLayers,
+  drawBloomFrameToCanvas,
+  drawFlowMapOverlay,
+} from './colorBloom.js';
 import { createConverterUI } from './ui.js';
 
 const state = createConverterState();
@@ -88,6 +102,7 @@ keysOverlay.addEventListener('click', (e) => {
 let media = createStarterSample(240, 240, 24);
 let autoBounds = computeGlobalAutoContrastBounds(media.frames, media.width, media.height);
 const subjectMask = new SubjectMask(media.width, media.height);
+const bloomFlowMap = new FlowMap(media.width, media.height);
 const history = new HistoryStack(40);
 
 const gridCache = new Map();
@@ -95,11 +110,13 @@ const srcCanvas = document.createElement('canvas');
 let cachedSrcIdx = -1;
 
 let frameIndex = 0;
+let bloomFrameIdx = 0;
 let isPlaying = true;
 let compareMode = false;
 let compareSplit = 0.5;
 let isDraggingSplit = false;
 let maskOverlay = false;
+let bloomShowFlowOverlay = false;
 let viewZoom = 1;
 let panX = 0;
 let panY = 0;
@@ -111,6 +128,9 @@ let lastTickMs = performance.now();
 let accumMs = 0;
 
 const overlayScratch = document.createElement('canvas');
+const bloomScratch = document.createElement('canvas');
+const flowOverlayScratch = document.createElement('canvas');
+const samOverlayScratch = document.createElement('canvas');
 let lastGridDimsKey = '';
 
 let cssW = 360;
@@ -118,7 +138,7 @@ let cssH = 360;
 let dpr = 1;
 let dirtyRender = true;
 
-// Brush / Lasso / Smart Click pointer state
+// Brush / Lasso / Smart Click / Color Bloom pointer state
 let isBrushing = false;
 let didMutateMask = false;
 let lastBrushPt = null;
@@ -129,14 +149,155 @@ let lassoPoints = [];
 let samPoints = [];
 let rawAiMatte = null; // { alpha: Uint8Array, width, height } for non-destructive edge refinement
 let guideLumaCache = { key: null, data: null };
+
+let bloomSeeds = []; // [{ type: 'point', nx, ny } | { type: 'stroke', points: [{nx, ny}] }]
+let bloomSamPoints = [];
+let bloomPriorityMask = null; // { alpha: Uint8Array, width, height } | null
+let isDrawingTouch = false;
+let activeTouchPts = [];
+let isPaintingFlow = false;
+let didMutateFlow = false;
+let lastFlowPt = null;
+let bloomFieldVer = 0;
+let bloomLayersVer = 0;
+let bloomArrivalCache = { key: null, data: null };
+let bloomLayersCache = { key: null, data: null };
+
 let mediaVersion = 0;
+let resetVersion = 0;
 let pendingCommitTimer = null;
 let pendingCommitLabel = 'Edit';
 
+function safeSetCapture(pointerId) {
+  try {
+    canvas.setPointerCapture(pointerId);
+  } catch {
+    // Ignore on synthetic or unsupported touch pointers
+  }
+}
+
+function isBrushActiveForResizing() {
+  if (compareMode) return false;
+  const bloomOwns = isBloomToolActive() && !maskOverlay;
+  if (bloomOwns) return state.bloomTool.startsWith('flow-');
+  return Boolean(state.maskEnabled && (state.maskTool === 'paint' || state.maskTool === 'erase'));
+}
+
+function getActiveSourceFrameIndex() {
+  if (!media || media.frames.length <= 1) return 0;
+  if (state.bloomEnabled) {
+    const step = Math.max(1, state.frameStep || 1);
+    return (bloomFrameIdx * step) % media.frames.length;
+  }
+  return Math.max(0, Math.min(media.frames.length - 1, frameIndex));
+}
+
+function cloneBloomSeeds(seeds) {
+  return (seeds || []).map((s) =>
+    s.type === 'stroke'
+      ? { type: 'stroke', points: (s.points || []).map((p) => ({ nx: p.nx, ny: p.ny })) }
+      : { type: 'point', nx: s.nx, ny: s.ny }
+  );
+}
+
+function invalidateBloomField() {
+  bloomFieldVer++;
+  bloomArrivalCache = { key: null, data: null };
+  dirtyRender = true;
+}
+
+function invalidateBloomLayers() {
+  bloomLayersVer++;
+  bloomLayersCache = { key: null, data: null };
+  dirtyRender = true;
+}
+
+function getEffectiveFrameCount() {
+  if (state.bloomEnabled && bloomSeeds.length > 0) {
+    return getBloomTimelineSpec(state).frameCount;
+  }
+  return media.frames.length;
+}
+
+function syncTimelineVisibility(prevTotal = null) {
+  const hadStatic = stageEl.classList.contains('static-media');
+  const total = getEffectiveFrameCount();
+  ui.setTimelineFrames(total, media.frames.length > 1);
+  if (state.bloomEnabled) {
+    if (bloomSeeds.length === 0) {
+      bloomFrameIdx = 0;
+    } else if (prevTotal && prevTotal > 1 && total > 1) {
+      bloomFrameIdx = Math.max(
+        0,
+        Math.min(total - 1, Math.round((bloomFrameIdx / (prevTotal - 1)) * (total - 1)))
+      );
+    } else if (bloomFrameIdx >= total) {
+      bloomFrameIdx = Math.max(0, total - 1);
+    }
+  }
+  const hasStatic = stageEl.classList.contains('static-media');
+  if (hadStatic !== hasStatic) {
+    fitCanvasToViewport();
+  }
+}
+
+/**
+ * Make sure changing a Color Bloom dropdown or slider produces immediate visible feedback
+ * instead of sitting invisibly in startPause (p=0) or endHold (p=1).
+ */
+function ensureBloomVisibleFrame(kind = 'field', replayIfPlaying = true) {
+  if (!state.bloomEnabled || bloomSeeds.length === 0) return;
+  const spec = getBloomTimelineSpec(state);
+  const curPhase = evaluateBloomPhase((bloomFrameIdx * spec.delayMs) / 1000, state);
+
+  if (kind === 'ripple') {
+    const rippleFrame = Math.min(
+      spec.frameCount - 1,
+      Math.max(1, Math.round(Math.max(0.2, spec.startPause * 0.55) * spec.fps))
+    );
+    bloomFrameIdx = rippleFrame;
+    accumMs = 0;
+    dirtyRender = true;
+    return;
+  }
+
+  if (kind === 'easing') {
+    if (isPlaying) {
+      bloomFrameIdx = Math.min(spec.frameCount - 1, Math.floor(spec.startPause * spec.fps));
+      accumMs = 0;
+    } else {
+      // Jump to rawU ~ 0.28 where smooth (0.09), swell (0.06), and linear (0.28) differ maximally
+      const targetSec = spec.startPause + spec.duration * 0.28;
+      bloomFrameIdx = Math.min(spec.frameCount - 1, Math.max(0, Math.round(targetSec * spec.fps)));
+    }
+    dirtyRender = true;
+    return;
+  }
+
+  if (isPlaying) {
+    if (replayIfPlaying || curPhase.progress <= 0.03 || curPhase.progress >= 0.96) {
+      // Start right as the sweep begins (or frame 0 when replaying multi-touch timing)
+      const startSec = kind === 'timing' ? 0 : spec.startPause;
+      bloomFrameIdx = Math.min(spec.frameCount - 1, Math.max(0, Math.floor(startSec * spec.fps)));
+      accumMs = 0;
+    }
+  } else if (curPhase.progress <= 0.04 || curPhase.progress >= 0.96) {
+    // Paused in dead startPause/endHold zone -> jump cleanly to mid-bloom (~42%) so user sees the frontier!
+    const midSec = spec.startPause + spec.duration * 0.42;
+    bloomFrameIdx = Math.min(spec.frameCount - 1, Math.max(0, Math.round(midSec * spec.fps)));
+  }
+  dirtyRender = true;
+}
+
+function isBloomToolActive() {
+  return Boolean(state.bloomEnabled && state.bloomTool && state.bloomTool !== 'none');
+}
+
 function getGuideLumaForCurrentFrame() {
-  const key = `${mediaVersion}:${frameIndex}:${subjectMask.width}x${subjectMask.height}`;
+  const srcIdx = getActiveSourceFrameIndex();
+  const key = `${mediaVersion}:${srcIdx}:${subjectMask.width}x${subjectMask.height}`;
   if (guideLumaCache.key === key && guideLumaCache.data) return guideLumaCache.data;
-  const f = media.frames[Math.min(frameIndex, media.frames.length - 1)];
+  const f = media.frames[srcIdx];
   const data = buildGuideLuma(f.rgba, media.width, media.height, subjectMask.width, subjectMask.height);
   guideLumaCache = { key, data };
   return data;
@@ -160,6 +321,8 @@ function applyRefinedRawMatte() {
     guide
   );
   subjectMask.applyAlphaSelection(refined, false, true);
+  invalidateBloomLayers();
+  invalidateBloomField();
   if (isCutoutMaskMode()) invalidateGridCache();
   else dirtyRender = true;
   return true;
@@ -196,12 +359,16 @@ function statesEqual(a, b) {
   return true;
 }
 
-function captureSnapshot(reuseMaskSnap = null) {
+function captureSnapshot(reuseMaskSnap = null, reuseFlowSnap = null) {
   return {
     state: { ...state },
     mask: reuseMaskSnap || subjectMask.snapshot(),
     rawMatte: rawAiMatte,
     samPoints: samPoints.map((p) => ({ ...p })),
+    bloomSeeds: cloneBloomSeeds(bloomSeeds),
+    bloomSamPoints: bloomSamPoints.map((p) => ({ ...p })),
+    bloomPriorityMask,
+    bloomFlow: reuseFlowSnap || bloomFlowMap.snapshot(),
   };
 }
 
@@ -209,25 +376,40 @@ function syncHistoryUI() {
   ui.renderHistory(history.list(), history.canUndo, history.canRedo);
 }
 
-function commitHistory(maskChanged = false, label = 'Edit') {
+function commitHistory(maskChanged = false, label = 'Edit', bloomDataChanged = false) {
   clearPendingCommit();
   const prev = history.present;
-  if (!maskChanged && prev && statesEqual(prev.state, state)) {
+  if (!maskChanged && !bloomDataChanged && prev && statesEqual(prev.state, state)) {
     return;
   }
-  const snap = captureSnapshot(maskChanged ? null : prev?.mask || null);
+  const snap = captureSnapshot(
+    maskChanged ? null : prev?.mask || null,
+    bloomDataChanged ? null : prev?.bloomFlow || null
+  );
   history.push(snap, label);
   syncHistoryUI();
 }
 
 function applySnapshot(snap) {
   if (!snap) return;
+  resetVersion++;
   Object.assign(state, snap.state);
   subjectMask.restore(snap.mask);
   rawAiMatte = snap.rawMatte || null;
   samPoints = (snap.samPoints || []).map((p) => ({ ...p }));
+  bloomSeeds = cloneBloomSeeds(snap.bloomSeeds);
+  bloomSamPoints = (snap.bloomSamPoints || []).map((p) => ({ ...p }));
+  bloomPriorityMask = snap.bloomPriorityMask || null;
+  bloomFlowMap.restore(snap.bloomFlow);
   ui.syncFromState();
+  syncTimelineVisibility();
+  if (getEffectiveFrameCount() <= 1) {
+    isPlaying = false;
+    accumMs = 0;
+  }
+  ui.setPlaying(isPlaying);
   syncHistoryUI();
+  invalidateBloomField();
   invalidateGridCache();
 }
 
@@ -263,7 +445,184 @@ function jumpToHistory(index) {
 
 function invalidateGridCache() {
   gridCache.clear();
+  invalidateBloomLayers();
   dirtyRender = true;
+}
+
+function getBloomArrivalField(srcIdx = 0) {
+  const fIdx = Math.max(0, Math.min(media.frames.length - 1, srcIdx));
+  const useSubjForNorm = Boolean(
+    state.bloomKeepSubject && state.maskEnabled && subjectMask.hasStroke && state.maskMode === 'keep-subject'
+  );
+  const key = [
+    mediaVersion,
+    fIdx,
+    bloomFieldVer,
+    state.bloomSpread,
+    state.bloomHugStrength,
+    state.bloomTiming,
+    useSubjForNorm ? 1 : 0,
+  ].join(':');
+  if (bloomArrivalCache.key === key) return bloomArrivalCache.data;
+  const f = media.frames[fIdx];
+  const data = computeBloomArrivalField(f.rgba, media.width, media.height, bloomSeeds, {
+    spread: state.bloomSpread,
+    hugStrength: state.bloomHugStrength,
+    timing: state.bloomTiming,
+    flowMap: bloomFlowMap,
+    keepSubject: useSubjForNorm,
+    subjectAlpha: useSubjForNorm ? subjectMask.getAlphaBuffer() : null,
+    subjectW: subjectMask.width,
+    subjectH: subjectMask.height,
+    priorityAlpha: bloomPriorityMask?.alpha || null,
+    priorityW: bloomPriorityMask?.width || 0,
+    priorityH: bloomPriorityMask?.height || 0,
+  });
+  bloomArrivalCache = { key, data };
+  return data;
+}
+
+function getBloomLayers(srcIdx, w, h) {
+  const fIdx = Math.max(0, Math.min(media.frames.length - 1, srcIdx));
+  const key = [
+    mediaVersion,
+    fIdx,
+    w,
+    h,
+    bloomLayersVer,
+    state.engine,
+    state.cols,
+    state.charset,
+    state.charset === 'custom' ? state.customRamp : '',
+    state.autoSortRamp ? 1 : 0,
+    state.shapeContrast,
+    state.edgeThreshold,
+    state.brailleThreshold,
+    state.brightness,
+    state.contrast,
+    state.gamma,
+    state.autoContrast ? 1 : 0,
+    state.blur,
+    state.dither,
+    state.invert ? 1 : 0,
+    state.colorMode,
+    state.tintPreset,
+    state.fgColor,
+    state.bgColor,
+    state.bgCutout,
+    state.maskEnabled ? 1 : 0,
+    state.maskMode,
+    subjectMask.hasStroke ? 1 : 0,
+    state.bloomRevealMode,
+    state.bloomEdgeStyle,
+    state.bloomKeepSubject ? 1 : 0,
+  ].join(':');
+  if (bloomLayersCache.key === key && bloomLayersCache.data) return bloomLayersCache.data;
+  const f = media.frames[fIdx];
+  const sc = getSourceCanvasForFrame(fIdx);
+  const beforeGrid =
+    state.bloomRevealMode !== 'bw-to-photo' ? getGridForFrame(fIdx) : null;
+  const data = bakeBloomLayers(w, h, f.rgba, media.width, media.height, sc, state, {
+    cellAspect,
+    autoBounds,
+    mask: subjectMask,
+    beforeGrid,
+  });
+  bloomLayersCache = { key, data };
+  return data;
+}
+
+function drawBloomPriorityOverlay() {
+  if (!bloomPriorityMask || !bloomPriorityMask.alpha) return;
+  const w = bloomPriorityMask.width;
+  const h = bloomPriorityMask.height;
+  if (samOverlayScratch.width !== w || samOverlayScratch.height !== h) {
+    samOverlayScratch.width = w;
+    samOverlayScratch.height = h;
+  }
+  const sCtx = samOverlayScratch.getContext('2d');
+  const img = sCtx.createImageData(w, h);
+  const d = img.data;
+  const a = bloomPriorityMask.alpha;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] >= 128) {
+      const o = i * 4;
+      d[o] = 110;
+      d[o + 1] = 231;
+      d[o + 2] = 183;
+      d[o + 3] = 92;
+    }
+  }
+  sCtx.putImageData(img, 0, 0);
+  ctx.save();
+  ctx.drawImage(samOverlayScratch, 0, 0, cssW, cssH);
+  ctx.restore();
+}
+
+function drawBloomSeedMarkers() {
+  ctx.save();
+  const invZ = 1 / viewZoom;
+  for (let i = 0; i < bloomSeeds.length; i++) {
+    const s = bloomSeeds[i];
+    if (s.type === 'stroke' && s.points?.length) {
+      ctx.beginPath();
+      ctx.moveTo(s.points[0].nx * cssW, s.points[0].ny * cssH);
+      for (let j = 1; j < s.points.length; j++) {
+        ctx.lineTo(s.points[j].nx * cssW, s.points[j].ny * cssH);
+      }
+      ctx.strokeStyle = '#050505';
+      ctx.lineWidth = 4 * invZ;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+      ctx.strokeStyle = '#72f1b8';
+      ctx.lineWidth = 2 * invZ;
+      ctx.stroke();
+      const head = s.points[0];
+      const hx = head.nx * cssW;
+      const hy = head.ny * cssH;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 7 * invZ, 0, Math.PI * 2);
+      ctx.fillStyle = '#050505';
+      ctx.fill();
+      ctx.lineWidth = 1.5 * invZ;
+      ctx.strokeStyle = '#72f1b8';
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `700 ${Math.max(8, 9.5 * invZ)}px ui-monospace, Menlo, Consolas, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(i + 1), hx, hy + 0.5 * invZ);
+    } else {
+      const px = s.nx * cssW;
+      const py = s.ny * cssH;
+      ctx.beginPath();
+      ctx.arc(px, py, 7.5 * invZ, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(5, 5, 5, 0.85)';
+      ctx.fill();
+      ctx.lineWidth = 1.5 * invZ;
+      ctx.strokeStyle = '#72f1b8';
+      ctx.stroke();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `700 ${Math.max(8, 9.5 * invZ)}px ui-monospace, Menlo, Consolas, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(i + 1), px, py + 0.5 * invZ);
+    }
+  }
+
+  if (isDrawingTouch && activeTouchPts.length >= 2) {
+    ctx.beginPath();
+    ctx.moveTo(activeTouchPts[0].nx * cssW, activeTouchPts[0].ny * cssH);
+    for (let j = 1; j < activeTouchPts.length; j++) {
+      ctx.lineTo(activeTouchPts[j].nx * cssW, activeTouchPts[j].ny * cssH);
+    }
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2 * invZ;
+    ctx.setLineDash([4 * invZ, 3 * invZ]);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function getGridForFrame(idx) {
@@ -371,24 +730,42 @@ function renderQuickMaskView(sc) {
 
 function renderCurrentFrame() {
   if (!media || media.frames.length === 0) return;
-  const idx = Math.max(0, Math.min(media.frames.length - 1, frameIndex));
-  const frame = media.frames[idx];
+  const bloomSpec = state.bloomEnabled ? getBloomTimelineSpec(state) : null;
+  const hasBloomAnim = Boolean(bloomSpec && bloomSeeds.length > 0);
+  const playIdx = hasBloomAnim
+    ? Math.max(0, Math.min(bloomSpec.frameCount - 1, bloomFrameIdx))
+    : Math.max(0, Math.min(media.frames.length - 1, frameIndex));
+  const srcIdx = getActiveSourceFrameIndex();
+  const frame = media.frames[srcIdx];
 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  const grid = getGridForFrame(idx);
+  const grid = getGridForFrame(srcIdx);
   const dimKey = `${mediaVersion}:${grid.cols}x${grid.rows}`;
   if (dimKey !== lastGridDimsKey) {
     lastGridDimsKey = dimKey;
     ui.updateGridMeta(media, grid.cols, grid.rows);
   }
 
+  const drawMainOutput = () => {
+    if (state.bloomEnabled && bloomSpec) {
+      const arrival = getBloomArrivalField(srcIdx);
+      const layers = getBloomLayers(srcIdx, cssW, cssH);
+      const phase = evaluateBloomPhase((playIdx * bloomSpec.delayMs) / 1000, state);
+      drawBloomFrameToCanvas(ctx, cssW, cssH, layers, arrival, phase, state, bloomSeeds, bloomScratch);
+    } else {
+      const needsSource = state.photoBlend > 0.01 || (state.maskEnabled && subjectMask.hasStroke);
+      const sc = needsSource ? getSourceCanvasForFrame(srcIdx) : null;
+      renderCompositeFrame(ctx, cssW, cssH, grid, sc, state, {
+        transparentBg: false,
+        mask: subjectMask,
+      });
+    }
+  };
+
   if (compareMode) {
-    const sc = getSourceCanvasForFrame(idx);
-    renderCompositeFrame(ctx, cssW, cssH, grid, sc, state, {
-      transparentBg: false,
-      mask: subjectMask,
-    });
+    const sc = getSourceCanvasForFrame(srcIdx);
+    drawMainOutput();
 
     // Left curtain = original source photo, Right = live ASCII/composite output
     const splitX = Math.round(Math.max(0, Math.min(1, compareSplit)) * cssW);
@@ -420,35 +797,96 @@ function renderCurrentFrame() {
       ctx.fillText('orig', 11, 9);
     }
     if (cssW - splitX > 52) {
+      const rightLbl = state.bloomEnabled ? 'bloom' : 'ascii';
       ctx.fillStyle = 'rgba(5,5,5,0.82)';
       ctx.fillRect(cssW - 48, 6, 42, 16);
       ctx.fillStyle = '#e8e8e8';
       ctx.textAlign = 'right';
-      ctx.fillText('ascii', cssW - 11, 9);
+      ctx.fillText(rightLbl, cssW - 11, 9);
     }
     ctx.restore();
   } else if (maskOverlay && state.maskEnabled) {
-    const sc = getSourceCanvasForFrame(idx);
+    const sc = getSourceCanvasForFrame(srcIdx);
     renderQuickMaskView(sc);
   } else {
-    const needsSource = state.photoBlend > 0.01 || (state.maskEnabled && subjectMask.hasStroke);
-    const sc = needsSource ? getSourceCanvasForFrame(idx) : null;
-    renderCompositeFrame(ctx, cssW, cssH, grid, sc, state, {
-      transparentBg: false,
-      mask: subjectMask,
-    });
+    drawMainOutput();
   }
 
-  // Live hover brush reticle (preview only; never rendered in exports)
-  const isBrushTool = state.maskTool === 'paint' || state.maskTool === 'erase';
-  if (state.maskEnabled && !compareMode && isBrushTool && hoverBrushPt) {
-    const rad = Math.max(3, (state.maskBrush / 200) * Math.min(cssW, cssH));
+  // Color Bloom preview overlays (never rendered in exports)
+  const bloomActiveTool = isBloomToolActive() && !maskOverlay;
+  if (state.bloomEnabled && !compareMode && !maskOverlay) {
+    if (bloomShowFlowOverlay || state.bloomTool.startsWith('flow-')) {
+      drawFlowMapOverlay(ctx, cssW, cssH, bloomFlowMap, flowOverlayScratch);
+    }
+    if ((bloomShowFlowOverlay || state.bloomTool === 'sam') && bloomPriorityMask) {
+      drawBloomPriorityOverlay();
+    }
+    // Show numbered touch pins when editing/paused or actively drawing; hide during unobstructed playback
+    if (state.bloomTool === 'touch' && (!isPlaying || isDrawingTouch || bloomSeeds.length === 0)) {
+      drawBloomSeedMarkers();
+    }
+    if (state.bloomTool === 'sam' && bloomSamPoints.length > 0) {
+      ctx.save();
+      for (const pt of bloomSamPoints) {
+        const px = pt.nx * cssW;
+        const py = pt.ny * cssH;
+        ctx.beginPath();
+        ctx.arc(px, py, 5 / viewZoom, 0, Math.PI * 2);
+        ctx.fillStyle = pt.label ? '#58e6d2' : '#ff6b6b';
+        ctx.fill();
+        ctx.lineWidth = 1.5 / viewZoom;
+        ctx.strokeStyle = '#050505';
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    if (bloomSeeds.length === 0 && bloomActiveTool) {
+      ctx.save();
+      const msg = 'click or drag touch point to grow color';
+      ctx.font = '600 11px ui-monospace, Menlo, Consolas, monospace';
+      const tw = ctx.measureText(msg).width;
+      const bw = tw + 18;
+      const bh = 24;
+      const bx = (cssW - bw) * 0.5;
+      const by = cssH - bh - 12;
+      ctx.fillStyle = 'rgba(5, 5, 5, 0.86)';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = '#404040';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+      ctx.fillStyle = '#e8e8e8';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(msg, cssW * 0.5, by + bh * 0.5);
+      ctx.restore();
+    }
+  }
+
+  // Live hover brush reticle (for Subject Mask brush/erase OR Color Bloom flow brush)
+  const isMaskBrush = state.maskEnabled && !bloomActiveTool && (state.maskTool === 'paint' || state.maskTool === 'erase');
+  const isFlowBrush = bloomActiveTool && state.bloomTool.startsWith('flow-');
+  if (!compareMode && hoverBrushPt && (isMaskBrush || isFlowBrush)) {
+    const rad = Math.max(1.5 / viewZoom, brushRadiusFrac(state.maskBrush) * Math.min(cssW, cssH));
+    const screenRad = rad * viewZoom;
+    let strokeCol = '#ffffff';
+    if (isFlowBrush) {
+      strokeCol =
+        state.bloomTool === 'flow-fast'
+          ? '#58e6d2'
+          : state.bloomTool === 'flow-slow'
+            ? '#f07346'
+            : '#ff6b6b';
+    } else if (state.maskTool === 'erase') {
+      strokeCol = '#ff6b6b';
+    }
     ctx.save();
     ctx.beginPath();
     ctx.arc(hoverBrushPt.nx * cssW, hoverBrushPt.ny * cssH, rad, 0, Math.PI * 2);
-    ctx.strokeStyle = state.maskTool === 'erase' ? '#ff6b6b' : '#ffffff';
-    ctx.lineWidth = 1.25;
-    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 1.25 / viewZoom;
+    if (screenRad >= 6) {
+      ctx.setLineDash([4 / viewZoom, 3 / viewZoom]);
+    }
     ctx.stroke();
     ctx.restore();
   }
@@ -472,7 +910,7 @@ function renderCurrentFrame() {
   }
 
   // Smart Click (SlimSAM) prompt markers (preview only; never rendered in exports)
-  if (state.maskEnabled && !compareMode && state.maskTool === 'sam' && samPoints.length > 0) {
+  if (state.maskEnabled && !bloomActiveTool && !compareMode && state.maskTool === 'sam' && samPoints.length > 0) {
     ctx.save();
     for (const pt of samPoints) {
       const px = pt.nx * cssW;
@@ -488,7 +926,9 @@ function renderCurrentFrame() {
     ctx.restore();
   }
 
-  ui.updateTimeline(idx, media.frames.length, frame.delayMs);
+  const tlCount = hasBloomAnim ? bloomSpec.frameCount : media.frames.length;
+  const tlDelay = hasBloomAnim ? bloomSpec.delayMs : frame.delayMs;
+  ui.updateTimeline(playIdx, tlCount, tlDelay);
   dirtyRender = false;
 }
 
@@ -497,13 +937,21 @@ function applyNewMedia(nextMedia) {
   mediaVersion++;
   autoBounds = computeGlobalAutoContrastBounds(media.frames, media.width, media.height);
   subjectMask.resize(media.width, media.height);
+  bloomFlowMap.resize(media.width, media.height);
   rawAiMatte = null;
   samPoints = [];
+  bloomSeeds = [];
+  bloomSamPoints = [];
+  bloomPriorityMask = null;
+  bloomShowFlowOverlay = false;
   guideLumaCache = { key: null, data: null };
   clearSmartClickCache();
   gridCache.clear();
+  invalidateBloomField();
+  invalidateBloomLayers();
   cachedSrcIdx = -1;
   frameIndex = 0;
+  bloomFrameIdx = 0;
   accumMs = 0;
   isPlaying = media.frames.length > 1;
   compareMode = false;
@@ -515,9 +963,11 @@ function applyNewMedia(nextMedia) {
   lastGridDimsKey = '';
 
   ui.updateMediaInfo(media);
+  syncTimelineVisibility();
   ui.setPlaying(isPlaying);
   ui.setCompare(false);
   ui.setMaskOverlay(false);
+  ui.setBloomFlowOverlay(false);
   clearPendingCommit();
   history.reset(captureSnapshot(), `Load ${media.name}`);
   syncHistoryUI();
@@ -557,21 +1007,37 @@ const ui = createConverterUI(state, {
   },
 
   onReset() {
+    resetVersion++;
     const hadMask = subjectMask.hasStroke || samPoints.length > 0;
+    const hadBloom =
+      bloomSeeds.length > 0 || bloomSamPoints.length > 0 || bloomPriorityMask !== null || bloomFlowMap.hasEdits;
     Object.assign(state, DEFAULT_CONVERTER_STATE);
     subjectMask.clear();
+    bloomFlowMap.clear();
     rawAiMatte = null;
     samPoints = [];
+    bloomSeeds = [];
+    bloomSamPoints = [];
+    bloomPriorityMask = null;
+    bloomShowFlowOverlay = false;
+    frameIndex = 0;
+    bloomFrameIdx = 0;
+    accumMs = 0;
+    isPlaying = media.frames.length > 1;
     compareMode = false;
     compareSplit = 0.5;
     maskOverlay = false;
     viewZoom = 1;
     applyCanvasTransform();
     ui.syncFromState();
+    syncTimelineVisibility();
+    ui.setPlaying(isPlaying);
     ui.setCompare(false);
     ui.setMaskOverlay(false);
+    ui.setBloomFlowOverlay(false);
+    invalidateBloomField();
     invalidateGridCache();
-    commitHistory(hadMask, 'Reset defaults');
+    commitHistory(hadMask, 'Reset defaults', hadBloom);
     ui.showToast('Reset converter settings');
   },
 
@@ -589,6 +1055,10 @@ const ui = createConverterUI(state, {
 
   onCommitHistory(label) {
     commitHistory(false, label || 'Edit');
+  },
+
+  onCommitMaskHistory(label) {
+    commitHistory(true, label || 'Refine mask');
   },
 
   onToggleCompare() {
@@ -613,33 +1083,175 @@ const ui = createConverterUI(state, {
     const preset = STYLE_PRESETS[presetKey];
     if (!preset) return;
     Object.assign(state, preset.patch);
+    if (presetKey === 'color-bloom') {
+      ui.openBloomSection();
+      maskOverlay = false;
+      ui.setMaskOverlay(false);
+      bloomFrameIdx = 0;
+      accumMs = 0;
+      isPlaying = bloomSeeds.length > 0 || media.frames.length > 1;
+      ui.setPlaying(isPlaying);
+    }
     ui.syncFromState();
+    syncTimelineVisibility();
+    invalidateBloomField();
     invalidateGridCache();
     commitHistory(false, `Preset: ${preset.label}`);
-    ui.showToast(`Preset: ${preset.label}`, 1200);
+    ui.showToast(
+      presetKey === 'color-bloom' && bloomSeeds.length === 0
+        ? 'Color bloom on · click or drag touch point(s)'
+        : `Preset: ${preset.label}`,
+      1800
+    );
   },
 
   onTogglePlay() {
-    if (media.frames.length <= 1) return;
+    if (getEffectiveFrameCount() <= 1) return;
     isPlaying = !isPlaying;
     accumMs = 0;
     ui.setPlaying(isPlaying);
   },
 
   onStepFrame(delta) {
-    if (media.frames.length <= 1) return;
+    const total = getEffectiveFrameCount();
+    if (total <= 1) return;
     isPlaying = false;
     ui.setPlaying(false);
-    frameIndex = (frameIndex + delta + media.frames.length) % media.frames.length;
+    if (state.bloomEnabled) {
+      bloomFrameIdx = (bloomFrameIdx + delta + total) % total;
+    } else {
+      frameIndex = (frameIndex + delta + total) % total;
+    }
     dirtyRender = true;
   },
 
   onScrubFrame(idx) {
-    if (media.frames.length <= 1) return;
+    const total = getEffectiveFrameCount();
+    if (total <= 1) return;
     isPlaying = false;
     ui.setPlaying(false);
-    frameIndex = Math.max(0, Math.min(media.frames.length - 1, idx));
+    const clamped = Math.max(0, Math.min(total - 1, idx));
+    if (state.bloomEnabled) bloomFrameIdx = clamped;
+    else frameIndex = clamped;
     dirtyRender = true;
+  },
+
+  onBloomToggle() {
+    syncTimelineVisibility();
+    if (state.bloomEnabled) {
+      ui.openBloomSection();
+      maskOverlay = false;
+      ui.setMaskOverlay(false);
+      bloomFrameIdx = 0;
+      accumMs = 0;
+      isPlaying = bloomSeeds.length > 0 || media.frames.length > 1;
+      ui.setPlaying(isPlaying);
+      invalidateBloomField();
+      invalidateBloomLayers();
+      if (bloomSeeds.length === 0) {
+        ui.showToast('Click or drag touch point(s) on canvas', 2200);
+      }
+    } else {
+      isPlaying = media.frames.length > 1;
+      ui.setPlaying(isPlaying);
+      dirtyRender = true;
+    }
+  },
+
+  onBloomLayersChange() {
+    invalidateBloomLayers();
+    ensureBloomVisibleFrame('edge', true);
+  },
+
+  onBloomFieldChange(isTiming = false) {
+    invalidateBloomField();
+    ensureBloomVisibleFrame(isTiming ? 'timing' : 'field', Boolean(isTiming));
+  },
+
+  onBloomEdgeChange(isDropdown = true) {
+    invalidateBloomLayers();
+    ensureBloomVisibleFrame('edge', Boolean(isDropdown));
+  },
+
+  onBloomEasingChange() {
+    ensureBloomVisibleFrame('easing', true);
+  },
+
+  onBloomRippleChange() {
+    ensureBloomVisibleFrame('ripple', true);
+  },
+
+  onBloomTimingChange(prevTotal = null) {
+    syncTimelineVisibility(prevTotal);
+    dirtyRender = true;
+  },
+
+  onBloomToolChange(tool) {
+    if (tool && tool !== 'none' && maskOverlay) {
+      maskOverlay = false;
+      ui.setMaskOverlay(false);
+    }
+    if (tool && tool.startsWith('flow-') && !bloomShowFlowOverlay) {
+      bloomShowFlowOverlay = true;
+      ui.setBloomFlowOverlay(true);
+    }
+    dirtyRender = true;
+  },
+
+  onSetBloomFlowOverlay(active) {
+    bloomShowFlowOverlay = Boolean(active);
+    ui.setBloomFlowOverlay(bloomShowFlowOverlay);
+    dirtyRender = true;
+  },
+
+  onBloomReplay() {
+    if (!state.bloomEnabled) {
+      state.bloomEnabled = true;
+      ui.syncFromState();
+      syncTimelineVisibility();
+    }
+    if (maskOverlay) {
+      maskOverlay = false;
+      ui.setMaskOverlay(false);
+    }
+    bloomFrameIdx = 0;
+    accumMs = 0;
+    isPlaying = bloomSeeds.length > 0 || media.frames.length > 1;
+    ui.setPlaying(isPlaying);
+    if (bloomSeeds.length === 0) {
+      ui.showToast('Click or drag touch point(s) on canvas first', 2000);
+    }
+    dirtyRender = true;
+  },
+
+  onBloomClearSeeds() {
+    if (bloomSeeds.length === 0) return;
+    bloomSeeds = [];
+    bloomFrameIdx = 0;
+    accumMs = 0;
+    isPlaying = media.frames.length > 1;
+    ui.setPlaying(isPlaying);
+    syncTimelineVisibility();
+    invalidateBloomField();
+    commitHistory(false, 'Clear touch points', true);
+    ui.showToast('Touch points cleared', 1100);
+  },
+
+  onBloomClearSam() {
+    if (!bloomPriorityMask && bloomSamPoints.length === 0) return;
+    bloomPriorityMask = null;
+    bloomSamPoints = [];
+    invalidateBloomField();
+    commitHistory(false, 'Clear SAM object', true);
+    ui.showToast('SAM touched object cleared', 1100);
+  },
+
+  onBloomClearFlow() {
+    if (!bloomFlowMap.hasEdits) return;
+    bloomFlowMap.clear();
+    invalidateBloomField();
+    commitHistory(false, 'Clear flow map', true);
+    ui.showToast('Topography flow cleared', 1100);
   },
 
   onGridParamsChange() {
@@ -657,6 +1269,7 @@ const ui = createConverterUI(state, {
       for (let i = 0; i < inv.length; i++) inv[i] = 255 - rawAiMatte.alpha[i];
       rawAiMatte = { ...rawAiMatte, alpha: inv };
     }
+    invalidateBloomField();
     invalidateGridCache();
     commitHistory(true, 'Invert mask');
     ui.showToast('Mask inverted');
@@ -667,6 +1280,7 @@ const ui = createConverterUI(state, {
     subjectMask.clear();
     rawAiMatte = null;
     samPoints = [];
+    invalidateBloomField();
     invalidateGridCache();
     if (hadMask) commitHistory(true, 'Clear mask');
     ui.showToast('Subject mask cleared');
@@ -686,10 +1300,13 @@ const ui = createConverterUI(state, {
 
   async onAutoRemoveBg() {
     if (isRunningAi || isExporting) return;
+    const runMediaVer = mediaVersion;
+    const runResetVer = resetVersion;
     isRunningAi = true;
     ui.setAiProgress(true, 0.03, `Loading ${state.aiModel}...`);
     try {
-      const sc = getSourceCanvasForFrame(frameIndex);
+      const srcIdx = getActiveSourceFrameIndex();
+      const sc = getSourceCanvasForFrame(srcIdx);
       const guide = getGuideLumaForCurrentFrame();
       const res = await runAiSubjectDetection(
         sc,
@@ -699,6 +1316,7 @@ const ui = createConverterUI(state, {
         (frac, msg) => ui.setAiProgress(true, frac, msg),
         guide
       );
+      if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
       samPoints = [];
       rawAiMatte = { alpha: res.alpha, width: res.width, height: res.height };
       state.maskEnabled = true;
@@ -711,6 +1329,7 @@ const ui = createConverterUI(state, {
       commitHistory(true, `AI: ${state.aiModel}${tag}`);
       ui.showToast(`Detected${tag || ' subject'} (${res.device})`, 2600);
     } catch (err) {
+      if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
       console.error(err);
       const msg = err?.message || String(err || 'model error');
       ui.showToast(`AI failed: ${msg}`, 3800);
@@ -722,13 +1341,25 @@ const ui = createConverterUI(state, {
 
   async onExportGif() {
     if (isExporting) return;
+    if (state.bloomEnabled && bloomSeeds.length === 0) {
+      ui.showToast('Click a touch point on the canvas first', 2400);
+      return;
+    }
     isExporting = true;
     ui.setExportProgress(true, 0.02, 'Preparing GIF...');
     try {
+      const bloomOpt = state.bloomEnabled
+        ? {
+            seeds: bloomSeeds,
+            arrival: getBloomArrivalField(0),
+            getArrivalForSource: (sIdx) => getBloomArrivalField(sIdx),
+            frameIndex: bloomFrameIdx,
+          }
+        : null;
       const res = await exportConvertedGif(
         media,
         state,
-        { cellAspect, autoBounds, mask: subjectMask },
+        { cellAspect, autoBounds, mask: subjectMask, bloom: bloomOpt },
         (frac, msg) => ui.setExportProgress(true, frac, msg)
       );
       ui.showToast(`Saved ${res.filename} (${res.sizeKb} KB)`);
@@ -743,13 +1374,25 @@ const ui = createConverterUI(state, {
 
   async onExportMp4() {
     if (isExporting) return;
+    if (state.bloomEnabled && bloomSeeds.length === 0) {
+      ui.showToast('Click a touch point on the canvas first', 2400);
+      return;
+    }
     isExporting = true;
     ui.setExportProgress(true, 0.02, 'Preparing MP4...');
     try {
+      const bloomOpt = state.bloomEnabled
+        ? {
+            seeds: bloomSeeds,
+            arrival: getBloomArrivalField(0),
+            getArrivalForSource: (sIdx) => getBloomArrivalField(sIdx),
+            frameIndex: bloomFrameIdx,
+          }
+        : null;
       const res = await exportConvertedMp4(
         media,
         state,
-        { cellAspect, autoBounds, mask: subjectMask },
+        { cellAspect, autoBounds, mask: subjectMask, bloom: bloomOpt },
         (frac, msg) => ui.setExportProgress(true, frac, msg)
       );
       ui.showToast(`Saved ${res.filename} (${res.sizeKb} KB)`);
@@ -766,10 +1409,15 @@ const ui = createConverterUI(state, {
     if (isExporting) return;
     isExporting = true;
     try {
-      const res = await exportConvertedPng(media, frameIndex, state, {
+      const srcIdx = getActiveSourceFrameIndex();
+      const bloomOpt = state.bloomEnabled
+        ? { seeds: bloomSeeds, arrival: getBloomArrivalField(srcIdx), frameIndex: bloomFrameIdx }
+        : null;
+      const res = await exportConvertedPng(media, srcIdx, state, {
         cellAspect,
         autoBounds,
         mask: subjectMask,
+        bloom: bloomOpt,
       });
       ui.showToast(`Saved ${res.filename} (${res.width}×${res.height})`);
     } catch (err) {
@@ -784,10 +1432,15 @@ const ui = createConverterUI(state, {
     if (isExporting) return;
     isExporting = true;
     try {
-      const res = await copyConvertedPng(media, frameIndex, state, {
+      const srcIdx = getActiveSourceFrameIndex();
+      const bloomOpt = state.bloomEnabled
+        ? { seeds: bloomSeeds, arrival: getBloomArrivalField(srcIdx), frameIndex: bloomFrameIdx }
+        : null;
+      const res = await copyConvertedPng(media, srcIdx, state, {
         cellAspect,
         autoBounds,
         mask: subjectMask,
+        bloom: bloomOpt,
       });
       ui.showToast(`Copied PNG (${res.width}×${res.height})`);
     } catch (err) {
@@ -801,7 +1454,7 @@ const ui = createConverterUI(state, {
   onExportSvg() {
     if (isExporting) return;
     try {
-      const res = exportConvertedSvg(media, frameIndex, state, {
+      const res = exportConvertedSvg(media, getActiveSourceFrameIndex(), state, {
         cellAspect,
         autoBounds,
         mask: subjectMask,
@@ -815,7 +1468,7 @@ const ui = createConverterUI(state, {
 
   async onCopyText() {
     try {
-      const grid = getGridForFrame(frameIndex);
+      const grid = getGridForFrame(getActiveSourceFrameIndex());
       await copyConvertedText(grid);
       ui.showToast(`Copied ${grid.cols}×${grid.rows} ASCII text`);
     } catch (err) {
@@ -825,7 +1478,7 @@ const ui = createConverterUI(state, {
   },
 
   onDownloadText() {
-    const grid = getGridForFrame(frameIndex);
+    const grid = getGridForFrame(getActiveSourceFrameIndex());
     const res = downloadConvertedText(grid, media.name);
     ui.showToast(`Saved ${res.filename}`);
   },
@@ -841,7 +1494,10 @@ function pointerToNormalized(e) {
 }
 
 canvas.addEventListener('contextmenu', (e) => {
-  if (state.maskEnabled && !compareMode && state.maskTool === 'sam') {
+  const bloomOwns = isBloomToolActive() && !maskOverlay;
+  const bloomRightClick = bloomOwns && (state.bloomTool === 'touch' || state.bloomTool === 'sam');
+  const maskRightClick = state.maskEnabled && !bloomOwns && state.maskTool === 'sam';
+  if (!compareMode && (bloomRightClick || maskRightClick)) {
     e.preventDefault();
   }
 });
@@ -860,7 +1516,7 @@ canvas.addEventListener('pointerdown', async (e) => {
     isPanning = true;
     panStart = { x: e.clientX, y: e.clientY, panX, panY };
     stageEl.classList.add('panning');
-    canvas.setPointerCapture(e.pointerId);
+    safeSetCapture(e.pointerId);
     return;
   }
 
@@ -870,9 +1526,122 @@ canvas.addEventListener('pointerdown', async (e) => {
     if (!pt) return;
     isDraggingSplit = true;
     compareSplit = pt.nx;
-    canvas.setPointerCapture(e.pointerId);
+    safeSetCapture(e.pointerId);
     dirtyRender = true;
     return;
+  }
+
+  // --- Color Bloom interactive canvas tools ---
+  if (isBloomToolActive() && !compareMode && !maskOverlay) {
+    const pt = pointerToNormalized(e);
+    if (!pt) return;
+
+    // 1. Touch point / contact stroke placement (left-click/drag adds; right-click removes nearest)
+    if (state.bloomTool === 'touch') {
+      if (e.button === 2) {
+        if (bloomSeeds.length === 0) return;
+        // Remove nearest seed within 0.08 normalized distance, or last seed otherwise
+        let bestIdx = bloomSeeds.length - 1;
+        let bestD = Infinity;
+        for (let i = 0; i < bloomSeeds.length; i++) {
+          const s = bloomSeeds[i];
+          const pts = s.type === 'stroke' && s.points?.length ? s.points : [{ nx: s.nx, ny: s.ny }];
+          for (const p of pts) {
+            const d = Math.hypot(p.nx - pt.nx, p.ny - pt.ny);
+            if (d < bestD) {
+              bestD = d;
+              bestIdx = i;
+            }
+          }
+        }
+        const removeIdx = bestD < 0.12 ? bestIdx : bloomSeeds.length - 1;
+        bloomSeeds.splice(removeIdx, 1);
+        if (bloomSeeds.length === 0) {
+          bloomFrameIdx = 0;
+          isPlaying = media.frames.length > 1;
+          ui.setPlaying(isPlaying);
+        }
+        syncTimelineVisibility();
+        invalidateBloomField();
+        commitHistory(false, `Remove touch #${removeIdx + 1}`, true);
+        ui.showToast(`Removed touch #${removeIdx + 1} (${bloomSeeds.length} left)`, 1100);
+        return;
+      }
+      if (e.button !== 0) return;
+      isDrawingTouch = true;
+      activeTouchPts = [pt];
+      safeSetCapture(e.pointerId);
+      dirtyRender = true;
+      return;
+    }
+
+    // 2. SAM "Touched Object First" priority object click
+    if (state.bloomTool === 'sam') {
+      if (e.button !== 0 && e.button !== 2) return;
+      if (isRunningAi || isExporting) return;
+      const runMediaVer = mediaVersion;
+      const runResetVer = resetVersion;
+      isRunningAi = true;
+      const isPositive = e.button === 0 && !e.altKey;
+      bloomSamPoints.push({ nx: pt.nx, ny: pt.ny, label: isPositive ? 1 : 0 });
+      dirtyRender = true;
+      ui.setAiProgress(true, 0.05, 'Running SAM touched object...');
+      try {
+        const srcIdx = getActiveSourceFrameIndex();
+        const sc = getSourceCanvasForFrame(srcIdx);
+        const frameKey = `${mediaVersion}:${srcIdx}`;
+        const res = await runSmartClickSegment(
+          sc,
+          frameKey,
+          bloomSamPoints,
+          bloomFlowMap.width,
+          bloomFlowMap.height,
+          (frac, msg) => ui.setAiProgress(true, frac, msg)
+        );
+        if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
+        bloomPriorityMask = { alpha: res.alpha, width: res.width, height: res.height };
+        invalidateBloomField();
+        bloomFrameIdx = 0;
+        accumMs = 0;
+        isPlaying = bloomSeeds.length > 0 || media.frames.length > 1;
+        ui.setPlaying(isPlaying);
+        commitHistory(false, `Bloom SAM obj (${bloomSamPoints.length}pt)`, true);
+        ui.showToast(
+          `Touched object locked (IoU ${(res.score * 100).toFixed(0)}%)`,
+          1700
+        );
+      } catch (err) {
+        if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
+        bloomSamPoints.pop();
+        console.error(err);
+        const msg = err?.message || String(err || 'error');
+        ui.showToast(`SlimSAM failed: ${msg}`, 3500);
+      } finally {
+        ui.setAiProgress(false);
+        isRunningAi = false;
+        dirtyRender = true;
+      }
+      return;
+    }
+
+    // 3. Manual Topography Flow Brush (Flow + / Flow - / Neutral)
+    if (state.bloomTool.startsWith('flow-')) {
+      if (e.button !== 0) return;
+      const flowMode =
+        state.bloomTool === 'flow-fast'
+          ? 'fast'
+          : state.bloomTool === 'flow-slow'
+            ? 'slow'
+            : 'erase';
+      isPaintingFlow = true;
+      didMutateFlow = true;
+      lastFlowPt = pt;
+      hoverBrushPt = pt;
+      safeSetCapture(e.pointerId);
+      bloomFlowMap.dab(pt.nx, pt.ny, brushRadiusFrac(state.maskBrush), flowMode);
+      invalidateBloomField();
+      return;
+    }
   }
 
   const allowRightClickSam = state.maskTool === 'sam' && e.button === 2;
@@ -883,14 +1652,17 @@ canvas.addEventListener('pointerdown', async (e) => {
   // Interactive Smart Click (SlimSAM: left-click = + subject, right-click or Alt+click = - exclude)
   if (state.maskTool === 'sam') {
     if (isRunningAi || isExporting) return;
+    const runMediaVer = mediaVersion;
+    const runResetVer = resetVersion;
     isRunningAi = true;
     const isPositive = e.button === 0 && !e.altKey;
     samPoints.push({ nx: pt.nx, ny: pt.ny, label: isPositive ? 1 : 0 });
     dirtyRender = true;
     ui.setAiProgress(true, 0.05, 'Running SlimSAM...');
     try {
-      const sc = getSourceCanvasForFrame(frameIndex);
-      const frameKey = `${mediaVersion}:${frameIndex}`;
+      const srcIdx = getActiveSourceFrameIndex();
+      const sc = getSourceCanvasForFrame(srcIdx);
+      const frameKey = `${mediaVersion}:${srcIdx}`;
       const res = await runSmartClickSegment(
         sc,
         frameKey,
@@ -899,6 +1671,7 @@ canvas.addEventListener('pointerdown', async (e) => {
         subjectMask.height,
         (frac, msg) => ui.setAiProgress(true, frac, msg)
       );
+      if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
       rawAiMatte = { alpha: res.alpha, width: res.width, height: res.height };
       applyRefinedRawMatte();
       commitHistory(true, `Smart click (${samPoints.length}pt)`);
@@ -907,6 +1680,7 @@ canvas.addEventListener('pointerdown', async (e) => {
         1600
       );
     } catch (err) {
+      if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
       samPoints.pop();
       console.error(err);
       const msg = err?.message || String(err || 'error');
@@ -921,7 +1695,7 @@ canvas.addEventListener('pointerdown', async (e) => {
 
   // Magic Wand click-to-select contiguous color region
   if (state.maskTool === 'wand') {
-    const f = media.frames[Math.min(frameIndex, media.frames.length - 1)];
+    const f = media.frames[getActiveSourceFrameIndex()];
     const { alpha, count } = magicWandFloodFill(
       f.rgba,
       media.width,
@@ -935,6 +1709,8 @@ canvas.addEventListener('pointerdown', async (e) => {
     const subtract = Boolean(e.altKey);
     subjectMask.applyAlphaSelection(alpha, subtract, false);
     rawAiMatte = null;
+    invalidateBloomLayers();
+    invalidateBloomField();
     if (isCutoutMaskMode()) invalidateGridCache();
     else dirtyRender = true;
     const pct = Math.max(1, Math.round((count / (subjectMask.width * subjectMask.height)) * 100));
@@ -948,7 +1724,7 @@ canvas.addEventListener('pointerdown', async (e) => {
     isLassoing = true;
     lassoErase = Boolean(e.altKey);
     lassoPoints = [pt];
-    canvas.setPointerCapture(e.pointerId);
+    safeSetCapture(e.pointerId);
     dirtyRender = true;
     return;
   }
@@ -959,8 +1735,10 @@ canvas.addEventListener('pointerdown', async (e) => {
   rawAiMatte = null;
   lastBrushPt = pt;
   hoverBrushPt = pt;
-  canvas.setPointerCapture(e.pointerId);
-  subjectMask.dab(pt.nx, pt.ny, state.maskBrush / 200, state.maskTool === 'erase');
+  safeSetCapture(e.pointerId);
+  subjectMask.dab(pt.nx, pt.ny, brushRadiusFrac(state.maskBrush), state.maskTool === 'erase');
+  invalidateBloomLayers();
+  invalidateBloomField();
   if (isCutoutMaskMode()) invalidateGridCache();
   else dirtyRender = true;
 });
@@ -977,6 +1755,52 @@ canvas.addEventListener('pointermove', (e) => {
     const pt = pointerToNormalized(e);
     if (pt) {
       compareSplit = pt.nx;
+      dirtyRender = true;
+    }
+    return;
+  }
+
+  if (isDrawingTouch) {
+    const pt = pointerToNormalized(e);
+    if (pt) {
+      const prev = activeTouchPts[activeTouchPts.length - 1];
+      if (!prev || Math.hypot(pt.nx - prev.nx, pt.ny - prev.ny) > 0.006) {
+        activeTouchPts.push(pt);
+      }
+      dirtyRender = true;
+    }
+    return;
+  }
+
+  if (isPaintingFlow && lastFlowPt) {
+    const pt = pointerToNormalized(e);
+    if (pt) {
+      hoverBrushPt = pt;
+      const flowMode =
+        state.bloomTool === 'flow-fast'
+          ? 'fast'
+          : state.bloomTool === 'flow-slow'
+            ? 'slow'
+            : 'erase';
+      didMutateFlow = true;
+      bloomFlowMap.strokeLine(
+        lastFlowPt.nx,
+        lastFlowPt.ny,
+        pt.nx,
+        pt.ny,
+        brushRadiusFrac(state.maskBrush),
+        flowMode
+      );
+      lastFlowPt = pt;
+      invalidateBloomField();
+    }
+    return;
+  }
+
+  if (isBloomToolActive() && !compareMode && !maskOverlay) {
+    const pt = pointerToNormalized(e);
+    if (pt && state.bloomTool.startsWith('flow-')) {
+      hoverBrushPt = pt;
       dirtyRender = true;
     }
     return;
@@ -1003,10 +1827,12 @@ canvas.addEventListener('pointermove', (e) => {
       lastBrushPt.ny,
       pt.nx,
       pt.ny,
-      state.maskBrush / 200,
+      brushRadiusFrac(state.maskBrush),
       state.maskTool === 'erase'
     );
     lastBrushPt = pt;
+    invalidateBloomLayers();
+    invalidateBloomField();
     if (isCutoutMaskMode()) invalidateGridCache();
     else dirtyRender = true;
     return;
@@ -1014,7 +1840,10 @@ canvas.addEventListener('pointermove', (e) => {
   dirtyRender = true;
 });
 
-const stopBrushing = () => {
+const stopBrushing = (e) => {
+  if (e?.pointerType === 'touch') {
+    hoverBrushPt = null;
+  }
   if (isPanning) {
     isPanning = false;
     panStart = null;
@@ -1031,6 +1860,8 @@ const stopBrushing = () => {
       if (count > 0) {
         subjectMask.applyAlphaSelection(alpha, subtract, false);
         rawAiMatte = null;
+        invalidateBloomLayers();
+        invalidateBloomField();
         if (isCutoutMaskMode()) invalidateGridCache();
         else dirtyRender = true;
         commitHistory(true, subtract ? 'Lasso erase' : 'Lasso select');
@@ -1042,7 +1873,45 @@ const stopBrushing = () => {
       dirtyRender = true;
     }
   }
+  if (isDrawingTouch) {
+    const pts = activeTouchPts;
+    isDrawingTouch = false;
+    activeTouchPts = [];
+    if (pts.length > 0) {
+      let pathLen = 0;
+      for (let i = 1; i < pts.length; i++) {
+        pathLen += Math.hypot(pts[i].nx - pts[i - 1].nx, pts[i].ny - pts[i - 1].ny);
+      }
+      if (pts.length >= 2 && pathLen >= 0.015) {
+        bloomSeeds.push({ type: 'stroke', points: pts });
+      } else {
+        bloomSeeds.push({ type: 'point', nx: pts[0].nx, ny: pts[0].ny });
+      }
+      invalidateBloomField();
+      syncTimelineVisibility();
+      bloomFrameIdx = 0;
+      accumMs = 0;
+      isPlaying = true;
+      ui.setPlaying(true);
+      commitHistory(false, `Touch #${bloomSeeds.length}`, true);
+      ui.showToast(`Touch #${bloomSeeds.length} placed · blooming`, 1200);
+    }
+  }
+  if (isPaintingFlow && didMutateFlow) {
+    const lbl =
+      state.bloomTool === 'flow-fast'
+        ? 'Flow + highway'
+        : state.bloomTool === 'flow-slow'
+          ? 'Flow - barrier'
+          : 'Flow erase';
+    commitHistory(false, lbl, true);
+  }
+  isPaintingFlow = false;
+  didMutateFlow = false;
+  lastFlowPt = null;
   if (isBrushing && didMutateMask) {
+    invalidateBloomLayers();
+    invalidateBloomField();
     commitHistory(true, state.maskTool === 'erase' ? 'Erase stroke' : 'Brush stroke');
   }
   isBrushing = false;
@@ -1053,7 +1922,7 @@ canvas.addEventListener('pointerup', stopBrushing);
 canvas.addEventListener('pointercancel', stopBrushing);
 canvas.addEventListener('pointerleave', () => {
   hoverBrushPt = null;
-  if (state.maskEnabled) dirtyRender = true;
+  if (state.maskEnabled || isBloomToolActive()) dirtyRender = true;
 });
 
 // --- Drag & Drop ---
@@ -1082,8 +1951,12 @@ stageEl.addEventListener('drop', (e) => {
 
 // --- Clipboard Paste (Ctrl+V) ---
 window.addEventListener('paste', (e) => {
-  const tag = document.activeElement?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+  const active = document.activeElement;
+  const isText =
+    active &&
+    (active.tagName === 'TEXTAREA' ||
+      (active.tagName === 'INPUT' && (active.type === 'text' || active.type === 'search')));
+  if (isText) return;
   const items = e.clipboardData?.items;
   if (!items) return;
   for (const item of items) {
@@ -1103,6 +1976,12 @@ stageEl.addEventListener(
   'wheel',
   (e) => {
     if (!keysOverlay.hidden || e.ctrlKey || e.metaKey) return;
+    // Plain scroll (no modifiers) only resizes brush when a brush tool is actually active
+    if (!e.altKey && !e.shiftKey && !isBrushActiveForResizing()) return;
+    // Ignore ASCII-only wheel shortcuts in B&W photo bloom mode
+    if (state.bloomEnabled && state.bloomRevealMode === 'bw-to-photo' && (e.altKey || e.shiftKey)) {
+      return;
+    }
     const res = applyWheelStep(state, e);
     if (!res) return;
     e.preventDefault();
@@ -1141,8 +2020,28 @@ window.addEventListener('keydown', (e) => {
 
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const tag = active?.tagName;
-  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
+  if (isTextInput || tag === 'SELECT') {
     if (e.key === 'Escape' && !keysOverlay.hidden) setKeysOpen(false);
+    return;
+  }
+  // When focused on a range slider, preserve native ArrowLeft/ArrowRight scrubbing
+  if (tag === 'INPUT' && active.type === 'range' && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    return;
+  }
+  // Guard brush-size [ / ] when no brush tool is active, and ASCII-only keys during B&W photo bloom
+  if ((e.key === '[' || e.key === ']') && !isBrushActiveForResizing()) return;
+  const lowerKey = (e.key || '').toLowerCase();
+  if (
+    state.bloomEnabled &&
+    state.bloomRevealMode === 'bw-to-photo' &&
+    ((e.key >= '1' && e.key <= '5') ||
+      e.key === '-' ||
+      e.key === '=' ||
+      e.key === '+' ||
+      lowerKey === 'd' ||
+      lowerKey === 'g' ||
+      lowerKey === 'i')
+  ) {
     return;
   }
 
@@ -1159,7 +2058,7 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (action.type === 'toggle-play') {
-    if (media.frames.length > 1) {
+    if (getEffectiveFrameCount() > 1) {
       isPlaying = !isPlaying;
       accumMs = 0;
       ui.setPlaying(isPlaying);
@@ -1202,12 +2101,38 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (action.type === 'step-frame') {
-    if (media.frames.length > 1) {
+    const total = getEffectiveFrameCount();
+    if (total > 1) {
       isPlaying = false;
       ui.setPlaying(false);
-      frameIndex = (frameIndex + action.delta + media.frames.length) % media.frames.length;
+      if (state.bloomEnabled) {
+        bloomFrameIdx = (bloomFrameIdx + action.delta + total) % total;
+      } else {
+        frameIndex = (frameIndex + action.delta + total) % total;
+      }
       dirtyRender = true;
     }
+    return;
+  }
+  if (action.type === 'bloom-touch') {
+    ui.openBloomSection();
+    if (maskOverlay) {
+      maskOverlay = false;
+      ui.setMaskOverlay(false);
+    }
+    ui.syncFromState();
+    syncTimelineVisibility();
+    if (action.commit) {
+      bloomFrameIdx = 0;
+      accumMs = 0;
+      isPlaying = bloomSeeds.length > 0 || media.frames.length > 1;
+      ui.setPlaying(isPlaying);
+      invalidateBloomField();
+      invalidateBloomLayers();
+      commitHistory(false, action.label || 'Bloom tool: touch');
+    }
+    dirtyRender = true;
+    ui.showToast(action.label || 'Bloom tool: touch', 950);
     return;
   }
   if (action.type === 'state') {
@@ -1230,14 +2155,24 @@ function tick(now) {
   const dt = Math.min(250, Math.max(0, now - lastTickMs));
   lastTickMs = now;
 
-  if (isPlaying && !isExporting && media.frames.length > 1) {
-    const step = Math.max(1, state.frameStep || 1);
-    const frameDelay = (media.frames[frameIndex].delayMs * step) / Math.max(0.25, state.playbackRate || 1);
-    accumMs += dt;
-    if (accumMs >= frameDelay) {
-      accumMs %= frameDelay;
-      frameIndex = (frameIndex + step) % media.frames.length;
-      dirtyRender = true;
+  if (isPlaying && !isExporting) {
+    if (state.bloomEnabled && bloomSeeds.length > 0) {
+      const spec = getBloomTimelineSpec(state);
+      accumMs += dt;
+      if (accumMs >= spec.delayMs) {
+        accumMs %= spec.delayMs;
+        bloomFrameIdx = (bloomFrameIdx + 1) % spec.frameCount;
+        dirtyRender = true;
+      }
+    } else if (media.frames.length > 1) {
+      const step = Math.max(1, state.frameStep || 1);
+      const frameDelay = (media.frames[frameIndex].delayMs * step) / Math.max(0.25, state.playbackRate || 1);
+      accumMs += dt;
+      if (accumMs >= frameDelay) {
+        accumMs %= frameDelay;
+        frameIndex = (frameIndex + step) % media.frames.length;
+        dirtyRender = true;
+      }
     }
   }
 

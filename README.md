@@ -14,13 +14,14 @@ Everything runs locally in the browser with no backend, no build step, and no ac
 ### `ascii.conv` — Media Converter & AI Subject Studio
 - **Input:** Drag-and-drop, file picker (`O`), or clipboard paste (`Ctrl+V`) for PNG, JPG, WebP, animated GIF, MP4, and WebM.
 - **5 Rendering Engines:** `6D Shape` (6-zone vector shape matching), `Brightness Ramp`, `Sobel Hybrid`, `Edges Only`, and `2×4 Braille`.
-- **1-Click Style Presets:** `photo+ascii`, `crt rgb`, `braille`, `terminal`, and `blueprint`, plus custom character ramps with optional ink-density auto-sorting and `Bayer 4×4` / `Atkinson` / `Floyd-Steinberg` dithering.
+- **1-Click Style Presets:** `photo+ascii`, `color bloom`, `crt rgb`, `braille`, `terminal`, and `blueprint`, plus custom character ramps with optional ink-density auto-sorting and `Bayer 4×4` / `Atkinson` / `Floyd-Steinberg` dithering.
 - **Local In-Browser AI Subject Detection (WebGPU with WASM fallback):**
   - **`RMBG-1.4`** (`briaai/RMBG-1.4`, q8) — animals, products, and fine interior cutouts.
   - **`MODNet`** (`Xenova/modnet`, q8) — fast human portrait isolation.
   - **`Consensus: RMBG + MODNet`** — dual-model geometric consensus to suppress single-model edge bleed.
   - **`Smart Click (SAM)`** (`Xenova/slimsam-77-uniform`, q8) — interactive left-click (`+`) / right-click (`-`) segmentation with cached image embeddings.
-- **Masking & Refinement:** 4 mask modes (`Photo subject + ASCII bg`, `ASCII subject (cut bg)`, `Remove masked`, `ASCII on mask only`), Brush (`B`), Erase (`E`), Lasso (`L`), Magic Wand (`W`), Quick Mask overlay (`Q`), live `Cutoff` / `Edge` / `Feather` / `Edge snap` (guided filter), canvas zoom/pan (`Z`/`0`), draggable split-curtain compare (`C`), and full clickable **History** (`Ctrl+Z` / `Ctrl+Shift+Z`).
+- **Color Bloom ("She Gives Life Color"):** Place touch points or drag contact lines (`T`) so color grows outward from where the subject touches the scene into a looping GIF or MP4. Supports 3 transitions (`Mono ASCII → Real photo`, `Mono ASCII → RGB ASCII`, `B&W photo → Real photo`), 5 spread modes (`Organic + Object-hugging`, `Organic ink bleed`, `Object-hugging flood`, `Radial + Object-hugging`, `Radial ripple`), 4 wave edges (`RGB-ASCII spark`, `Soft fade`, `Vivid glow`, `Crisp ink`), Simultaneous/Staggered multi-touch ripples, optional `SAM object` fill-first lock, and manual `Flow +` / `Flow -` topography brushing.
+- **Masking & Refinement:** 4 mask modes (`Photo subject + ASCII bg`, `ASCII subject (cut bg)`, `Remove masked`, `ASCII on mask only`), fine-tip Brush (`B`, size `1–100`), Erase (`E`), Lasso (`L`), Magic Wand (`W`), Quick Mask overlay (`Q`), live `Cutoff` / `Edge` / `Feather` / `Edge snap` (guided filter), canvas zoom/pan (`Z`/`0`), draggable split-curtain compare (`C`), and full clickable **History** (`Ctrl+Z` / `Ctrl+Shift+Z`).
 - **Export:** Animated `GIF`, H.264 `Video MP4`, `PNG 2×` (opaque or transparent), clipboard `Copy PNG`, vector `Save SVG`, `Copy text`, and `.txt`.
 
 ### `ascii.bloom` — 3D ASCII Flower Studio
@@ -70,7 +71,7 @@ Press `?` inside `ascii.conv` for the in-app overlay.
 | `Ctrl+V` / `O` | Paste clipboard image / open file |
 | `Scroll` / `Alt+Scroll` / `Shift+Scroll` | Resize brush / adjust columns / adjust contrast |
 | `1` – `5` | Switch rendering engine |
-| `B` / `E` / `L` / `W` / `S` | Brush / Erase / Lasso / Magic Wand / Smart Click (SAM) |
+| `B` / `E` / `L` / `W` / `S` / `T` | Brush / Erase / Lasso / Magic Wand / Smart Click / Color Bloom Touch |
 | `M` / `Q` / `X` | Toggle mask / Quick Mask overlay / cycle mask mode |
 | `C` / `Z` / `0` | Split compare curtain / cycle zoom (`1×–3×`) / reset zoom |
 | `Space` / `←` `→` | Play-pause / step frame |
