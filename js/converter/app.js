@@ -50,6 +50,7 @@ import {
   bakeBloomLayers,
   drawBloomFrameToCanvas,
   drawFlowMapOverlay,
+  drawBloomRegionOverlay,
 } from './colorBloom.js';
 import { createConverterUI } from './ui.js';
 
@@ -102,6 +103,8 @@ keysOverlay.addEventListener('click', (e) => {
 let media = createStarterSample(240, 240, 24);
 let autoBounds = computeGlobalAutoContrastBounds(media.frames, media.width, media.height);
 const subjectMask = new SubjectMask(media.width, media.height);
+const bloomTargetMask = new SubjectMask(media.width, media.height);
+const bloomBlockMask = new SubjectMask(media.width, media.height);
 const bloomFlowMap = new FlowMap(media.width, media.height);
 const history = new HistoryStack(40);
 
@@ -152,12 +155,20 @@ let guideLumaCache = { key: null, data: null };
 
 let bloomSeeds = []; // [{ type: 'point', nx, ny } | { type: 'stroke', points: [{nx, ny}] }]
 let bloomSamPoints = [];
-let bloomPriorityMask = null; // { alpha: Uint8Array, width, height } | null
+let bloomSamRegion = 'target';
+let bloomSamBaseAlpha = null; // Uint8Array snapshot before current SAM object session
+let bloomSamBlockBaseAlpha = null; // Uint8Array snapshot of bloomBlockMask when refining Receive SAM
 let isDrawingTouch = false;
 let activeTouchPts = [];
 let isPaintingFlow = false;
 let didMutateFlow = false;
 let lastFlowPt = null;
+let isBrushingBloomRegion = false;
+let didMutateBloomRegion = false;
+let lastBloomBrushPt = null;
+let isLassoingBloomRegion = false;
+let bloomLassoErase = false;
+let bloomLassoPoints = [];
 let bloomFieldVer = 0;
 let bloomLayersVer = 0;
 let bloomArrivalCache = { key: null, data: null };
@@ -165,6 +176,7 @@ let bloomLayersCache = { key: null, data: null };
 
 let mediaVersion = 0;
 let resetVersion = 0;
+let activePreset = null;
 let pendingCommitTimer = null;
 let pendingCommitLabel = 'Edit';
 
@@ -179,8 +191,60 @@ function safeSetCapture(pointerId) {
 function isBrushActiveForResizing() {
   if (compareMode) return false;
   const bloomOwns = isBloomToolActive() && !maskOverlay;
-  if (bloomOwns) return state.bloomTool.startsWith('flow-');
+  if (bloomOwns) {
+    return (
+      state.bloomTool.startsWith('flow-') ||
+      state.bloomTool === 'region-paint' ||
+      state.bloomTool === 'region-erase'
+    );
+  }
   return Boolean(state.maskEnabled && (state.maskTool === 'paint' || state.maskTool === 'erase'));
+}
+
+function getActiveBloomMask() {
+  return state.bloomRegion === 'block' ? bloomBlockMask : bloomTargetMask;
+}
+
+function pruneMaskIfEmpty(mask) {
+  if (!mask || !mask.hasStroke) return;
+  const buf = mask.getAlphaBuffer();
+  if (!buf) {
+    mask.clear();
+    return;
+  }
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] > 8) return;
+  }
+  mask.clear();
+}
+
+function resetBloomSamSession() {
+  bloomSamPoints = [];
+  bloomSamBaseAlpha = null;
+  bloomSamBlockBaseAlpha = null;
+  if (typeof ui !== 'undefined' && ui?.setBloomRegionStatus) {
+    ui.setBloomRegionStatus({
+      hasTarget: bloomTargetMask.hasStroke,
+      hasBlock: bloomBlockMask.hasStroke,
+      samPointCount: 0,
+    });
+  }
+}
+
+function syncBloomRegionUI() {
+  if (typeof ui !== 'undefined' && ui?.setBloomRegionStatus) {
+    ui.setBloomRegionStatus({
+      hasTarget: bloomTargetMask.hasStroke,
+      hasBlock: bloomBlockMask.hasStroke,
+      samPointCount: bloomSamPoints.length,
+    });
+  }
+}
+
+function invalidateBloomMasks() {
+  invalidateBloomLayers();
+  invalidateBloomField();
+  syncBloomRegionUI();
 }
 
 function getActiveSourceFrameIndex() {
@@ -359,16 +423,21 @@ function statesEqual(a, b) {
   return true;
 }
 
-function captureSnapshot(reuseMaskSnap = null, reuseFlowSnap = null) {
+function captureSnapshot(reuseMaskSnap = null, reuseBloomSnaps = null) {
   return {
     state: { ...state },
+    activePreset,
     mask: reuseMaskSnap || subjectMask.snapshot(),
     rawMatte: rawAiMatte,
     samPoints: samPoints.map((p) => ({ ...p })),
     bloomSeeds: cloneBloomSeeds(bloomSeeds),
     bloomSamPoints: bloomSamPoints.map((p) => ({ ...p })),
-    bloomPriorityMask,
-    bloomFlow: reuseFlowSnap || bloomFlowMap.snapshot(),
+    bloomSamRegion,
+    bloomSamBaseAlpha,
+    bloomSamBlockBaseAlpha,
+    bloomTarget: reuseBloomSnaps?.bloomTarget || bloomTargetMask.snapshot(),
+    bloomBlock: reuseBloomSnaps?.bloomBlock || bloomBlockMask.snapshot(),
+    bloomFlow: reuseBloomSnaps?.bloomFlow || bloomFlowMap.snapshot(),
   };
 }
 
@@ -384,7 +453,15 @@ function commitHistory(maskChanged = false, label = 'Edit', bloomDataChanged = f
   }
   const snap = captureSnapshot(
     maskChanged ? null : prev?.mask || null,
-    bloomDataChanged ? null : prev?.bloomFlow || null
+    bloomDataChanged
+      ? null
+      : prev
+        ? {
+            bloomTarget: prev.bloomTarget,
+            bloomBlock: prev.bloomBlock,
+            bloomFlow: prev.bloomFlow,
+          }
+        : null
   );
   history.push(snap, label);
   syncHistoryUI();
@@ -394,14 +471,21 @@ function applySnapshot(snap) {
   if (!snap) return;
   resetVersion++;
   Object.assign(state, snap.state);
+  activePreset = snap.activePreset || null;
   subjectMask.restore(snap.mask);
   rawAiMatte = snap.rawMatte || null;
   samPoints = (snap.samPoints || []).map((p) => ({ ...p }));
   bloomSeeds = cloneBloomSeeds(snap.bloomSeeds);
   bloomSamPoints = (snap.bloomSamPoints || []).map((p) => ({ ...p }));
-  bloomPriorityMask = snap.bloomPriorityMask || null;
+  bloomSamRegion = snap.bloomSamRegion || 'target';
+  bloomSamBaseAlpha = snap.bloomSamBaseAlpha || null;
+  bloomSamBlockBaseAlpha = snap.bloomSamBlockBaseAlpha || null;
+  bloomTargetMask.restore(snap.bloomTarget);
+  bloomBlockMask.restore(snap.bloomBlock);
   bloomFlowMap.restore(snap.bloomFlow);
   ui.syncFromState();
+  ui.setActivePreset(activePreset);
+  syncBloomRegionUI();
   syncTimelineVisibility();
   if (getEffectiveFrameCount() <= 1) {
     isPlaying = false;
@@ -418,10 +502,11 @@ function performUndo() {
     clearPendingCommit();
     commitHistory(false, pendingCommitLabel);
   }
+  const undoneLabel = history.present?.label;
   const prev = history.undo();
   if (!prev) return;
   applySnapshot(prev);
-  ui.showToast(`Undo: ${prev.label}`, 1100);
+  ui.showToast(`Undid: ${undoneLabel || prev.label}`, 1200);
 }
 
 function performRedo() {
@@ -429,7 +514,7 @@ function performRedo() {
   const next = history.redo();
   if (!next) return;
   applySnapshot(next);
-  ui.showToast(`Redo: ${next.label}`, 1100);
+  ui.showToast(`Redid: ${next.label}`, 1200);
 }
 
 function jumpToHistory(index) {
@@ -461,6 +546,9 @@ function getBloomArrivalField(srcIdx = 0) {
     state.bloomSpread,
     state.bloomHugStrength,
     state.bloomTiming,
+    state.bloomTargetMode || 'only',
+    bloomTargetMask.hasStroke ? 1 : 0,
+    bloomBlockMask.hasStroke ? 1 : 0,
     useSubjForNorm ? 1 : 0,
   ].join(':');
   if (bloomArrivalCache.key === key) return bloomArrivalCache.data;
@@ -474,9 +562,13 @@ function getBloomArrivalField(srcIdx = 0) {
     subjectAlpha: useSubjForNorm ? subjectMask.getAlphaBuffer() : null,
     subjectW: subjectMask.width,
     subjectH: subjectMask.height,
-    priorityAlpha: bloomPriorityMask?.alpha || null,
-    priorityW: bloomPriorityMask?.width || 0,
-    priorityH: bloomPriorityMask?.height || 0,
+    targetAlpha: bloomTargetMask.hasStroke ? bloomTargetMask.getAlphaBuffer() : null,
+    targetW: bloomTargetMask.width,
+    targetH: bloomTargetMask.height,
+    targetMode: state.bloomTargetMode || 'only',
+    blockAlpha: bloomBlockMask.hasStroke ? bloomBlockMask.getAlphaBuffer() : null,
+    blockW: bloomBlockMask.width,
+    blockH: bloomBlockMask.height,
   });
   bloomArrivalCache = { key, data };
   return data;
@@ -516,6 +608,9 @@ function getBloomLayers(srcIdx, w, h) {
     state.bloomRevealMode,
     state.bloomEdgeStyle,
     state.bloomKeepSubject ? 1 : 0,
+    state.bloomTargetMode || 'only',
+    bloomTargetMask.hasStroke ? 1 : 0,
+    bloomBlockMask.hasStroke ? 1 : 0,
   ].join(':');
   if (bloomLayersCache.key === key && bloomLayersCache.data) return bloomLayersCache.data;
   const f = media.frames[fIdx];
@@ -526,37 +621,12 @@ function getBloomLayers(srcIdx, w, h) {
     cellAspect,
     autoBounds,
     mask: subjectMask,
+    targetMask: bloomTargetMask,
+    blockMask: bloomBlockMask,
     beforeGrid,
   });
   bloomLayersCache = { key, data };
   return data;
-}
-
-function drawBloomPriorityOverlay() {
-  if (!bloomPriorityMask || !bloomPriorityMask.alpha) return;
-  const w = bloomPriorityMask.width;
-  const h = bloomPriorityMask.height;
-  if (samOverlayScratch.width !== w || samOverlayScratch.height !== h) {
-    samOverlayScratch.width = w;
-    samOverlayScratch.height = h;
-  }
-  const sCtx = samOverlayScratch.getContext('2d');
-  const img = sCtx.createImageData(w, h);
-  const d = img.data;
-  const a = bloomPriorityMask.alpha;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] >= 128) {
-      const o = i * 4;
-      d[o] = 110;
-      d[o + 1] = 231;
-      d[o + 2] = 183;
-      d[o + 3] = 92;
-    }
-  }
-  sCtx.putImageData(img, 0, 0);
-  ctx.save();
-  ctx.drawImage(samOverlayScratch, 0, 0, cssW, cssH);
-  ctx.restore();
 }
 
 function drawBloomSeedMarkers() {
@@ -778,7 +848,7 @@ function renderCurrentFrame() {
       ctx.restore();
     }
 
-    // Crisp 1px vertical TUI divider + corner tags
+    // Crisp 1px vertical TUI divider + centered drag grip + corner tags
     ctx.save();
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 1.5;
@@ -786,6 +856,21 @@ function renderCurrentFrame() {
     ctx.moveTo(splitX + 0.5, 0);
     ctx.lineTo(splitX + 0.5, cssH);
     ctx.stroke();
+
+    const gripW = 22;
+    const gripH = 18;
+    const gripX = Math.round(splitX - gripW * 0.5);
+    const gripY = Math.round(cssH * 0.5 - gripH * 0.5);
+    ctx.fillStyle = '#080808';
+    ctx.fillRect(gripX, gripY, gripW, gripH);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(gripX + 0.5, gripY + 0.5, gripW - 1, gripH - 1);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '600 10px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('‹›', splitX + 0.5, cssH * 0.5 + 0.5);
 
     ctx.font = '600 10px ui-monospace, Menlo, Consolas, monospace';
     ctx.textBaseline = 'top';
@@ -818,21 +903,25 @@ function renderCurrentFrame() {
     if (bloomShowFlowOverlay || state.bloomTool.startsWith('flow-')) {
       drawFlowMapOverlay(ctx, cssW, cssH, bloomFlowMap, flowOverlayScratch);
     }
-    if ((bloomShowFlowOverlay || state.bloomTool === 'sam') && bloomPriorityMask) {
-      drawBloomPriorityOverlay();
+    if (
+      (bloomShowFlowOverlay || state.bloomTool.startsWith('region-')) &&
+      (bloomTargetMask.hasStroke || bloomBlockMask.hasStroke)
+    ) {
+      drawBloomRegionOverlay(ctx, cssW, cssH, bloomTargetMask, bloomBlockMask, samOverlayScratch);
     }
     // Show numbered touch pins when editing/paused or actively drawing; hide during unobstructed playback
     if (state.bloomTool === 'touch' && (!isPlaying || isDrawingTouch || bloomSeeds.length === 0)) {
       drawBloomSeedMarkers();
     }
-    if (state.bloomTool === 'sam' && bloomSamPoints.length > 0) {
+    if (state.bloomTool === 'region-sam' && bloomSamPoints.length > 0) {
       ctx.save();
+      const posCol = state.bloomRegion === 'block' ? '#ff5c72' : '#6ee7b7';
       for (const pt of bloomSamPoints) {
         const px = pt.nx * cssW;
         const py = pt.ny * cssH;
         ctx.beginPath();
         ctx.arc(px, py, 5 / viewZoom, 0, Math.PI * 2);
-        ctx.fillStyle = pt.label ? '#58e6d2' : '#ff6b6b';
+        ctx.fillStyle = pt.label ? posCol : '#ffb454';
         ctx.fill();
         ctx.lineWidth = 1.5 / viewZoom;
         ctx.strokeStyle = '#050505';
@@ -840,9 +929,32 @@ function renderCurrentFrame() {
       }
       ctx.restore();
     }
+    if (isLassoingBloomRegion && bloomLassoPoints.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(bloomLassoPoints[0].nx * cssW, bloomLassoPoints[0].ny * cssH);
+      for (let i = 1; i < bloomLassoPoints.length; i++) {
+        ctx.lineTo(bloomLassoPoints[i].nx * cssW, bloomLassoPoints[i].ny * cssH);
+      }
+      ctx.closePath();
+      const isBlockLayer = state.bloomRegion === 'block';
+      ctx.fillStyle = bloomLassoErase
+        ? 'rgba(255, 180, 84, 0.16)'
+        : isBlockLayer
+          ? 'rgba(255, 92, 114, 0.16)'
+          : 'rgba(110, 231, 183, 0.16)';
+      ctx.fill();
+      ctx.strokeStyle = bloomLassoErase ? '#ffb454' : isBlockLayer ? '#ff5c72' : '#6ee7b7';
+      ctx.lineWidth = 1.25 / viewZoom;
+      ctx.setLineDash([5 / viewZoom, 3 / viewZoom]);
+      ctx.stroke();
+      ctx.restore();
+    }
     if (bloomSeeds.length === 0 && bloomActiveTool) {
       ctx.save();
-      const msg = 'click or drag touch point to grow color';
+      const msg = state.bloomTool.startsWith('region-')
+        ? `select ${state.bloomRegion === 'block' ? 'blocked' : 'target'} objects · press T to drop origin`
+        : 'click or drag origin point to grow color';
       ctx.font = '600 11px ui-monospace, Menlo, Consolas, monospace';
       const tw = ctx.measureText(msg).width;
       const bw = tw + 18;
@@ -862,10 +974,12 @@ function renderCurrentFrame() {
     }
   }
 
-  // Live hover brush reticle (for Subject Mask brush/erase OR Color Bloom flow brush)
+  // Live hover brush reticle (for Subject Mask brush/erase OR Color Bloom region/flow brush)
   const isMaskBrush = state.maskEnabled && !bloomActiveTool && (state.maskTool === 'paint' || state.maskTool === 'erase');
   const isFlowBrush = bloomActiveTool && state.bloomTool.startsWith('flow-');
-  if (!compareMode && hoverBrushPt && (isMaskBrush || isFlowBrush)) {
+  const isBloomRegionBrush =
+    bloomActiveTool && (state.bloomTool === 'region-paint' || state.bloomTool === 'region-erase');
+  if (!compareMode && hoverBrushPt && (isMaskBrush || isFlowBrush || isBloomRegionBrush)) {
     const rad = Math.max(1.5 / viewZoom, brushRadiusFrac(state.maskBrush) * Math.min(cssW, cssH));
     const screenRad = rad * viewZoom;
     let strokeCol = '#ffffff';
@@ -876,6 +990,13 @@ function renderCurrentFrame() {
           : state.bloomTool === 'flow-slow'
             ? '#f07346'
             : '#ff6b6b';
+    } else if (isBloomRegionBrush) {
+      strokeCol =
+        state.bloomTool === 'region-erase'
+          ? '#ffb454'
+          : state.bloomRegion === 'block'
+            ? '#ff5c72'
+            : '#6ee7b7';
     } else if (state.maskTool === 'erase') {
       strokeCol = '#ff6b6b';
     }
@@ -937,12 +1058,13 @@ function applyNewMedia(nextMedia) {
   mediaVersion++;
   autoBounds = computeGlobalAutoContrastBounds(media.frames, media.width, media.height);
   subjectMask.resize(media.width, media.height);
+  bloomTargetMask.resize(media.width, media.height);
+  bloomBlockMask.resize(media.width, media.height);
   bloomFlowMap.resize(media.width, media.height);
   rawAiMatte = null;
   samPoints = [];
   bloomSeeds = [];
-  bloomSamPoints = [];
-  bloomPriorityMask = null;
+  resetBloomSamSession();
   bloomShowFlowOverlay = false;
   guideLumaCache = { key: null, data: null };
   clearSmartClickCache();
@@ -963,6 +1085,8 @@ function applyNewMedia(nextMedia) {
   lastGridDimsKey = '';
 
   ui.updateMediaInfo(media);
+  activePreset = null;
+  ui.setActivePreset(null);
   syncTimelineVisibility();
   ui.setPlaying(isPlaying);
   ui.setCompare(false);
@@ -1010,15 +1134,20 @@ const ui = createConverterUI(state, {
     resetVersion++;
     const hadMask = subjectMask.hasStroke || samPoints.length > 0;
     const hadBloom =
-      bloomSeeds.length > 0 || bloomSamPoints.length > 0 || bloomPriorityMask !== null || bloomFlowMap.hasEdits;
+      bloomSeeds.length > 0 ||
+      bloomSamPoints.length > 0 ||
+      bloomTargetMask.hasStroke ||
+      bloomBlockMask.hasStroke ||
+      bloomFlowMap.hasEdits;
     Object.assign(state, DEFAULT_CONVERTER_STATE);
     subjectMask.clear();
+    bloomTargetMask.clear();
+    bloomBlockMask.clear();
     bloomFlowMap.clear();
     rawAiMatte = null;
     samPoints = [];
     bloomSeeds = [];
-    bloomSamPoints = [];
-    bloomPriorityMask = null;
+    resetBloomSamSession();
     bloomShowFlowOverlay = false;
     frameIndex = 0;
     bloomFrameIdx = 0;
@@ -1030,6 +1159,8 @@ const ui = createConverterUI(state, {
     viewZoom = 1;
     applyCanvasTransform();
     ui.syncFromState();
+    activePreset = null;
+    ui.setActivePreset(null);
     syncTimelineVisibility();
     ui.setPlaying(isPlaying);
     ui.setCompare(false);
@@ -1065,6 +1196,7 @@ const ui = createConverterUI(state, {
     compareMode = !compareMode;
     ui.setCompare(compareMode);
     dirtyRender = true;
+    renderCurrentFrame();
   },
 
   onCycleZoom() {
@@ -1083,14 +1215,18 @@ const ui = createConverterUI(state, {
     const preset = STYLE_PRESETS[presetKey];
     if (!preset) return;
     Object.assign(state, preset.patch);
+    activePreset = presetKey;
+    ui.setActivePreset(activePreset);
     if (presetKey === 'color-bloom') {
-      ui.openBloomSection();
+      ui.openBloomSection(true);
       maskOverlay = false;
       ui.setMaskOverlay(false);
       bloomFrameIdx = 0;
       accumMs = 0;
       isPlaying = bloomSeeds.length > 0 || media.frames.length > 1;
       ui.setPlaying(isPlaying);
+    } else if (presetKey === 'photo-ascii') {
+      if (ui.els.secColor) ui.els.secColor.open = true;
     }
     ui.syncFromState();
     syncTimelineVisibility();
@@ -1099,7 +1235,7 @@ const ui = createConverterUI(state, {
     commitHistory(false, `Preset: ${preset.label}`);
     ui.showToast(
       presetKey === 'color-bloom' && bloomSeeds.length === 0
-        ? 'Color bloom on · click or drag touch point(s)'
+        ? 'Color bloom on · pick objects or click origin (T)'
         : `Preset: ${preset.label}`,
       1800
     );
@@ -1139,7 +1275,7 @@ const ui = createConverterUI(state, {
   onBloomToggle() {
     syncTimelineVisibility();
     if (state.bloomEnabled) {
-      ui.openBloomSection();
+      ui.openBloomSection(true);
       maskOverlay = false;
       ui.setMaskOverlay(false);
       bloomFrameIdx = 0;
@@ -1149,7 +1285,7 @@ const ui = createConverterUI(state, {
       invalidateBloomField();
       invalidateBloomLayers();
       if (bloomSeeds.length === 0) {
-        ui.showToast('Click or drag touch point(s) on canvas', 2200);
+        ui.showToast('Pick objects or click origin (T) on canvas', 2200);
       }
     } else {
       isPlaying = media.frames.length > 1;
@@ -1186,16 +1322,110 @@ const ui = createConverterUI(state, {
     dirtyRender = true;
   },
 
+  onBloomTargetModeChange() {
+    invalidateBloomMasks();
+    ensureBloomVisibleFrame('field', true);
+  },
+
+  onBloomRegionChange(layer, changed) {
+    if (maskOverlay) {
+      maskOverlay = false;
+      ui.setMaskOverlay(false);
+    }
+    if (changed) {
+      resetBloomSamSession();
+    } else {
+      syncBloomRegionUI();
+    }
+    dirtyRender = true;
+    ui.showToast(
+      layer === 'block' ? 'Editing Block layer (stays ASCII)' : 'Editing Receive layer (blooms)',
+      1200
+    );
+  },
+
   onBloomToolChange(tool) {
     if (tool && tool !== 'none' && maskOverlay) {
       maskOverlay = false;
       ui.setMaskOverlay(false);
+    }
+    if (tool !== 'region-sam' && bloomSamPoints.length > 0) {
+      resetBloomSamSession();
+    } else {
+      syncBloomRegionUI();
     }
     if (tool && tool.startsWith('flow-') && !bloomShowFlowOverlay) {
       bloomShowFlowOverlay = true;
       ui.setBloomFlowOverlay(true);
     }
     dirtyRender = true;
+  },
+
+  onBloomSamNextObject() {
+    if (bloomSamPoints.length === 0) return;
+    resetBloomSamSession();
+    dirtyRender = true;
+    ui.showToast('Object locked · click another object to add', 1500);
+  },
+
+  async onBloomAutoDetect() {
+    if (isRunningAi || isExporting) return;
+    const runMediaVer = mediaVersion;
+    const runResetVer = resetVersion;
+    const region = state.bloomRegion === 'block' ? 'block' : 'target';
+    const destMask = region === 'block' ? bloomBlockMask : bloomTargetMask;
+    isRunningAi = true;
+    ui.setAiProgress(true, 0.03, `Detecting ${region === 'block' ? 'block' : 'receive'} objects...`);
+    try {
+      const srcIdx = getActiveSourceFrameIndex();
+      const sc = getSourceCanvasForFrame(srcIdx);
+      const guide = getGuideLumaForCurrentFrame();
+      const res = await runAiSubjectDetection(
+        sc,
+        destMask.width,
+        destMask.height,
+        state.aiModel,
+        (frac, msg) => ui.setAiProgress(true, frac, msg),
+        guide
+      );
+      if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
+      const refined = refineMatteAlpha(
+        res.alpha,
+        res.width,
+        res.height,
+        { edgeSnap: true, cutoff: 0, expand: 0, feather: 1 },
+        guide
+      );
+      resetBloomSamSession();
+      destMask.applyAlphaSelection(refined, false, false);
+      if (region === 'target' && bloomBlockMask.hasStroke) {
+        bloomBlockMask.applyAlphaSelection(refined, true, false);
+        pruneMaskIfEmpty(bloomBlockMask);
+      }
+      state.bloomEnabled = true;
+      if (!state.bloomTool || !state.bloomTool.startsWith('region-')) {
+        state.bloomTool = 'region-sam';
+      }
+      ui.syncFromState();
+      invalidateBloomMasks();
+      ensureBloomVisibleFrame('field', false);
+      commitHistory(false, `Bloom AI ${region === 'block' ? 'block' : 'receive'}`, true);
+      ui.showToast(
+        region === 'block'
+          ? `Blocked detected subject (${res.device})`
+          : `Added detected subject to Receive (${res.device})`,
+        2200
+      );
+    } catch (err) {
+      if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
+      console.error(err);
+      const msg = err?.message || String(err || 'model error');
+      ui.showToast(`AI failed: ${msg}`, 3500);
+    } finally {
+      ui.setAiProgress(false);
+      isRunningAi = false;
+      dirtyRender = true;
+    }
   },
 
   onSetBloomFlowOverlay(active) {
@@ -1237,13 +1467,48 @@ const ui = createConverterUI(state, {
     ui.showToast('Touch points cleared', 1100);
   },
 
-  onBloomClearSam() {
-    if (!bloomPriorityMask && bloomSamPoints.length === 0) return;
-    bloomPriorityMask = null;
-    bloomSamPoints = [];
-    invalidateBloomField();
-    commitHistory(false, 'Clear SAM object', true);
-    ui.showToast('SAM touched object cleared', 1100);
+  onBloomFromSubject() {
+    if (!subjectMask.hasStroke) {
+      ui.showToast('Create a subject mask in Color & Mask first', 2000);
+      return;
+    }
+    const alpha = subjectMask.getAlphaBuffer();
+    if (!alpha) return;
+    const region = state.bloomRegion === 'block' ? 'block' : 'target';
+    const destMask = getActiveBloomMask();
+    resetBloomSamSession();
+    destMask.applyAlphaSelection(alpha, false, false);
+    if (region === 'target' && bloomBlockMask.hasStroke) {
+      bloomBlockMask.applyAlphaSelection(alpha, true, false);
+      pruneMaskIfEmpty(bloomBlockMask);
+    }
+    state.bloomEnabled = true;
+    ui.syncFromState();
+    invalidateBloomMasks();
+    ensureBloomVisibleFrame('field', false);
+    const layerLbl = region === 'block' ? 'block' : 'receive';
+    commitHistory(false, `Copy subject → ${layerLbl}`, true);
+    ui.showToast(`Copied subject mask to ${layerLbl}`, 1500);
+  },
+
+  onBloomClearTarget() {
+    if (!bloomTargetMask.hasStroke && !(bloomSamRegion === 'target' && bloomSamPoints.length > 0)) return;
+    bloomTargetMask.clear();
+    if (bloomSamRegion === 'target') resetBloomSamSession();
+    invalidateBloomMasks();
+    ensureBloomVisibleFrame('field', false);
+    commitHistory(false, 'Clear bloom receive', true);
+    ui.showToast('Receive objects cleared (blooms whole image)', 1400);
+  },
+
+  onBloomClearBlock() {
+    if (!bloomBlockMask.hasStroke && !(bloomSamRegion === 'block' && bloomSamPoints.length > 0)) return;
+    bloomBlockMask.clear();
+    if (bloomSamRegion === 'block') resetBloomSamSession();
+    invalidateBloomMasks();
+    ensureBloomVisibleFrame('field', false);
+    commitHistory(false, 'Clear bloom block', true);
+    ui.showToast('Blocked objects cleared', 1200);
   },
 
   onBloomClearFlow() {
@@ -1353,6 +1618,8 @@ const ui = createConverterUI(state, {
             seeds: bloomSeeds,
             arrival: getBloomArrivalField(0),
             getArrivalForSource: (sIdx) => getBloomArrivalField(sIdx),
+            targetMask: bloomTargetMask,
+            blockMask: bloomBlockMask,
             frameIndex: bloomFrameIdx,
           }
         : null;
@@ -1386,6 +1653,8 @@ const ui = createConverterUI(state, {
             seeds: bloomSeeds,
             arrival: getBloomArrivalField(0),
             getArrivalForSource: (sIdx) => getBloomArrivalField(sIdx),
+            targetMask: bloomTargetMask,
+            blockMask: bloomBlockMask,
             frameIndex: bloomFrameIdx,
           }
         : null;
@@ -1411,7 +1680,13 @@ const ui = createConverterUI(state, {
     try {
       const srcIdx = getActiveSourceFrameIndex();
       const bloomOpt = state.bloomEnabled
-        ? { seeds: bloomSeeds, arrival: getBloomArrivalField(srcIdx), frameIndex: bloomFrameIdx }
+        ? {
+            seeds: bloomSeeds,
+            arrival: getBloomArrivalField(srcIdx),
+            targetMask: bloomTargetMask,
+            blockMask: bloomBlockMask,
+            frameIndex: bloomFrameIdx,
+          }
         : null;
       const res = await exportConvertedPng(media, srcIdx, state, {
         cellAspect,
@@ -1434,7 +1709,13 @@ const ui = createConverterUI(state, {
     try {
       const srcIdx = getActiveSourceFrameIndex();
       const bloomOpt = state.bloomEnabled
-        ? { seeds: bloomSeeds, arrival: getBloomArrivalField(srcIdx), frameIndex: bloomFrameIdx }
+        ? {
+            seeds: bloomSeeds,
+            arrival: getBloomArrivalField(srcIdx),
+            targetMask: bloomTargetMask,
+            blockMask: bloomBlockMask,
+            frameIndex: bloomFrameIdx,
+          }
         : null;
       const res = await copyConvertedPng(media, srcIdx, state, {
         cellAspect,
@@ -1495,7 +1776,7 @@ function pointerToNormalized(e) {
 
 canvas.addEventListener('contextmenu', (e) => {
   const bloomOwns = isBloomToolActive() && !maskOverlay;
-  const bloomRightClick = bloomOwns && (state.bloomTool === 'touch' || state.bloomTool === 'sam');
+  const bloomRightClick = bloomOwns && (state.bloomTool === 'touch' || state.bloomTool === 'region-sam');
   const maskRightClick = state.maskEnabled && !bloomOwns && state.maskTool === 'sam';
   if (!compareMode && (bloomRightClick || maskRightClick)) {
     e.preventDefault();
@@ -1522,6 +1803,7 @@ canvas.addEventListener('pointerdown', async (e) => {
 
   // Draggable split-curtain compare slider
   if (compareMode && e.button === 0) {
+    e.preventDefault();
     const pt = pointerToNormalized(e);
     if (!pt) return;
     isDraggingSplit = true;
@@ -1533,6 +1815,7 @@ canvas.addEventListener('pointerdown', async (e) => {
 
   // --- Color Bloom interactive canvas tools ---
   if (isBloomToolActive() && !compareMode && !maskOverlay) {
+    if (e.button === 0 || e.button === 2) e.preventDefault();
     const pt = pointerToNormalized(e);
     if (!pt) return;
 
@@ -1575,17 +1858,44 @@ canvas.addEventListener('pointerdown', async (e) => {
       return;
     }
 
-    // 2. SAM "Touched Object First" priority object click
-    if (state.bloomTool === 'sam') {
+    // 2. Bloom Region Smart Click (SAM) — supports Receive & Block layers + multi-object Shift+Click!
+    if (state.bloomTool === 'region-sam') {
       if (e.button !== 0 && e.button !== 2) return;
       if (isRunningAi || isExporting) return;
       const runMediaVer = mediaVersion;
       const runResetVer = resetVersion;
-      isRunningAi = true;
+      const region = state.bloomRegion === 'block' ? 'block' : 'target';
+      const destMask = getActiveBloomMask();
       const isPositive = e.button === 0 && !e.altKey;
+
+      // Shift+Left-click (or switching layer) locks previous SAM object and starts a new additive object
+      const startingFresh =
+        bloomSamPoints.length === 0 ||
+        bloomSamRegion !== region ||
+        (isPositive && e.shiftKey);
+      const prevPoints = bloomSamPoints.slice();
+      const prevRegion = bloomSamRegion;
+      const prevBase = bloomSamBaseAlpha;
+      const prevBlockBase = bloomSamBlockBaseAlpha;
+
+      if (startingFresh) {
+        bloomSamRegion = region;
+        bloomSamPoints = [];
+        const curBuf = destMask.getAlphaBuffer();
+        bloomSamBaseAlpha = curBuf ? new Uint8Array(curBuf) : null;
+        const curBlockBuf = region === 'target' ? bloomBlockMask.getAlphaBuffer() : null;
+        bloomSamBlockBaseAlpha = curBlockBuf ? new Uint8Array(curBlockBuf) : null;
+      }
+
+      isRunningAi = true;
       bloomSamPoints.push({ nx: pt.nx, ny: pt.ny, label: isPositive ? 1 : 0 });
+      syncBloomRegionUI();
       dirtyRender = true;
-      ui.setAiProgress(true, 0.05, 'Running SAM touched object...');
+      ui.setAiProgress(
+        true,
+        0.05,
+        `Running SAM (${region === 'block' ? 'block' : 'receive'})...`
+      );
       try {
         const srcIdx = getActiveSourceFrameIndex();
         const sc = getSourceCanvasForFrame(srcIdx);
@@ -1594,25 +1904,57 @@ canvas.addEventListener('pointerdown', async (e) => {
           sc,
           frameKey,
           bloomSamPoints,
-          bloomFlowMap.width,
-          bloomFlowMap.height,
+          destMask.width,
+          destMask.height,
           (frac, msg) => ui.setAiProgress(true, frac, msg)
         );
         if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
-        bloomPriorityMask = { alpha: res.alpha, width: res.width, height: res.height };
-        invalidateBloomField();
-        bloomFrameIdx = 0;
-        accumMs = 0;
-        isPlaying = bloomSeeds.length > 0 || media.frames.length > 1;
-        ui.setPlaying(isPlaying);
-        commitHistory(false, `Bloom SAM obj (${bloomSamPoints.length}pt)`, true);
+        const guide = getGuideLumaForCurrentFrame();
+        const refined = refineMatteAlpha(
+          res.alpha,
+          res.width,
+          res.height,
+          { edgeSnap: true, cutoff: 0, expand: 0, feather: 1 },
+          guide
+        );
+        // Combine cleanly with any previously locked objects / brush strokes in `bloomSamBaseAlpha`
+        const combined = new Uint8Array(refined.length);
+        if (bloomSamBaseAlpha && bloomSamBaseAlpha.length === refined.length) {
+          for (let i = 0; i < refined.length; i++) {
+            const a = bloomSamBaseAlpha[i];
+            const b = refined[i];
+            combined[i] = a > b ? a : b;
+          }
+        } else {
+          combined.set(refined);
+        }
+        destMask.applyAlphaSelection(combined, false, true);
+        // Adding to Receive clears Block underneath (restoring from pre-session snapshot first so refinement stays clean)
+        if (region === 'target') {
+          if (bloomSamBlockBaseAlpha && bloomSamBlockBaseAlpha.length === refined.length) {
+            bloomBlockMask.applyAlphaSelection(bloomSamBlockBaseAlpha, false, true);
+            bloomBlockMask.applyAlphaSelection(refined, true, false);
+            pruneMaskIfEmpty(bloomBlockMask);
+          } else if (bloomBlockMask.hasStroke) {
+            bloomBlockMask.applyAlphaSelection(refined, true, false);
+            pruneMaskIfEmpty(bloomBlockMask);
+          }
+        }
+        invalidateBloomMasks();
+        ensureBloomVisibleFrame('field', false);
+        const layerLbl = region === 'block' ? 'block' : 'receive';
+        commitHistory(false, `Bloom SAM ${layerLbl} (${bloomSamPoints.length}pt)`, true);
         ui.showToast(
-          `Touched object locked (IoU ${(res.score * 100).toFixed(0)}%)`,
+          `${region === 'block' ? 'Blocked' : 'Receive'} ${isPositive ? '+' : '-'} (IoU ${(res.score * 100).toFixed(0)}%)`,
           1700
         );
       } catch (err) {
         if (mediaVersion !== runMediaVer || resetVersion !== runResetVer) return;
-        bloomSamPoints.pop();
+        bloomSamPoints = prevPoints;
+        bloomSamRegion = prevRegion;
+        bloomSamBaseAlpha = prevBase;
+        bloomSamBlockBaseAlpha = prevBlockBase;
+        syncBloomRegionUI();
         console.error(err);
         const msg = err?.message || String(err || 'error');
         ui.showToast(`SlimSAM failed: ${msg}`, 3500);
@@ -1621,6 +1963,71 @@ canvas.addEventListener('pointerdown', async (e) => {
         isRunningAi = false;
         dirtyRender = true;
       }
+      return;
+    }
+
+    // 2b. Bloom Region Magic Wand (click adds contiguous region; Alt+click subtracts)
+    if (state.bloomTool === 'region-wand') {
+      if (e.button !== 0) return;
+      const destMask = getActiveBloomMask();
+      const region = state.bloomRegion === 'block' ? 'block' : 'target';
+      const f = media.frames[getActiveSourceFrameIndex()];
+      const { alpha, count } = magicWandFloodFill(
+        f.rgba,
+        media.width,
+        media.height,
+        destMask.width,
+        destMask.height,
+        pt.nx,
+        pt.ny,
+        state.wandTolerance
+      );
+      const subtract = Boolean(e.altKey);
+      resetBloomSamSession();
+      destMask.applyAlphaSelection(alpha, subtract, false);
+      if (subtract) pruneMaskIfEmpty(destMask);
+      if (!subtract && region === 'target' && bloomBlockMask.hasStroke) {
+        bloomBlockMask.applyAlphaSelection(alpha, true, false);
+        pruneMaskIfEmpty(bloomBlockMask);
+      }
+      invalidateBloomMasks();
+      ensureBloomVisibleFrame('field', false);
+      const pct = Math.max(1, Math.round((count / (destMask.width * destMask.height)) * 100));
+      const layerLbl = region === 'block' ? 'block' : 'receive';
+      commitHistory(false, `Bloom wand ${subtract ? '-' : '+'} ${layerLbl}`, true);
+      ui.showToast(`${subtract ? 'Subtracted' : 'Selected'} ${pct}% (${layerLbl})`, 1200);
+      return;
+    }
+
+    // 2c. Bloom Region Freehand Lasso (drag loop adds; Alt+drag subtracts)
+    if (state.bloomTool === 'region-lasso') {
+      if (e.button !== 0) return;
+      resetBloomSamSession();
+      isLassoingBloomRegion = true;
+      bloomLassoErase = Boolean(e.altKey);
+      bloomLassoPoints = [pt];
+      safeSetCapture(e.pointerId);
+      dirtyRender = true;
+      return;
+    }
+
+    // 2d. Bloom Region Brush / Erase
+    if (state.bloomTool === 'region-paint' || state.bloomTool === 'region-erase') {
+      if (e.button !== 0) return;
+      const destMask = getActiveBloomMask();
+      const erase = state.bloomTool === 'region-erase';
+      resetBloomSamSession();
+      isBrushingBloomRegion = true;
+      didMutateBloomRegion = true;
+      lastBloomBrushPt = pt;
+      hoverBrushPt = pt;
+      safeSetCapture(e.pointerId);
+      const rad = brushRadiusFrac(state.maskBrush);
+      destMask.dab(pt.nx, pt.ny, rad, erase);
+      if (!erase && state.bloomRegion !== 'block' && bloomBlockMask.hasStroke) {
+        bloomBlockMask.dab(pt.nx, pt.ny, rad, true);
+      }
+      invalidateBloomMasks();
       return;
     }
 
@@ -1646,6 +2053,7 @@ canvas.addEventListener('pointerdown', async (e) => {
 
   const allowRightClickSam = state.maskTool === 'sam' && e.button === 2;
   if (!state.maskEnabled || compareMode || (e.button !== 0 && !allowRightClickSam)) return;
+  e.preventDefault();
   const pt = pointerToNormalized(e);
   if (!pt) return;
 
@@ -1772,6 +2180,36 @@ canvas.addEventListener('pointermove', (e) => {
     return;
   }
 
+  if (isLassoingBloomRegion) {
+    const pt = pointerToNormalized(e);
+    if (pt) {
+      const prev = bloomLassoPoints[bloomLassoPoints.length - 1];
+      if (!prev || Math.hypot(pt.nx - prev.nx, pt.ny - prev.ny) > 0.005) {
+        bloomLassoPoints.push(pt);
+      }
+      dirtyRender = true;
+    }
+    return;
+  }
+
+  if (isBrushingBloomRegion && lastBloomBrushPt) {
+    const pt = pointerToNormalized(e);
+    if (pt) {
+      hoverBrushPt = pt;
+      const destMask = getActiveBloomMask();
+      const erase = state.bloomTool === 'region-erase';
+      const rad = brushRadiusFrac(state.maskBrush);
+      didMutateBloomRegion = true;
+      destMask.strokeLine(lastBloomBrushPt.nx, lastBloomBrushPt.ny, pt.nx, pt.ny, rad, erase);
+      if (!erase && state.bloomRegion !== 'block' && bloomBlockMask.hasStroke) {
+        bloomBlockMask.strokeLine(lastBloomBrushPt.nx, lastBloomBrushPt.ny, pt.nx, pt.ny, rad, true);
+      }
+      lastBloomBrushPt = pt;
+      invalidateBloomMasks();
+    }
+    return;
+  }
+
   if (isPaintingFlow && lastFlowPt) {
     const pt = pointerToNormalized(e);
     if (pt) {
@@ -1799,7 +2237,12 @@ canvas.addEventListener('pointermove', (e) => {
 
   if (isBloomToolActive() && !compareMode && !maskOverlay) {
     const pt = pointerToNormalized(e);
-    if (pt && state.bloomTool.startsWith('flow-')) {
+    if (
+      pt &&
+      (state.bloomTool.startsWith('flow-') ||
+        state.bloomTool === 'region-paint' ||
+        state.bloomTool === 'region-erase')
+    ) {
       hoverBrushPt = pt;
       dirtyRender = true;
     }
@@ -1897,6 +2340,48 @@ const stopBrushing = (e) => {
       ui.showToast(`Touch #${bloomSeeds.length} placed · blooming`, 1200);
     }
   }
+  if (isLassoingBloomRegion) {
+    const pts = bloomLassoPoints;
+    const subtract = bloomLassoErase;
+    isLassoingBloomRegion = false;
+    bloomLassoPoints = [];
+    if (pts.length >= 3) {
+      const destMask = getActiveBloomMask();
+      const region = state.bloomRegion === 'block' ? 'block' : 'target';
+      const { alpha, count } = rasterizePolygonMask(pts, destMask.width, destMask.height);
+      if (count > 0) {
+        destMask.applyAlphaSelection(alpha, subtract, false);
+        if (subtract) pruneMaskIfEmpty(destMask);
+        if (!subtract && region === 'target' && bloomBlockMask.hasStroke) {
+          bloomBlockMask.applyAlphaSelection(alpha, true, false);
+          pruneMaskIfEmpty(bloomBlockMask);
+        }
+        invalidateBloomMasks();
+        ensureBloomVisibleFrame('field', false);
+        const layerLbl = region === 'block' ? 'block' : 'receive';
+        commitHistory(false, `Bloom lasso ${subtract ? '-' : '+'} ${layerLbl}`, true);
+        ui.showToast(`Lasso ${subtract ? 'subtracted' : 'added'} (${layerLbl})`, 1100);
+      } else {
+        dirtyRender = true;
+      }
+    } else {
+      dirtyRender = true;
+    }
+  }
+  if (isBrushingBloomRegion && didMutateBloomRegion) {
+    const destMask = getActiveBloomMask();
+    const erase = state.bloomTool === 'region-erase';
+    const region = state.bloomRegion === 'block' ? 'block' : 'target';
+    if (erase) pruneMaskIfEmpty(destMask);
+    else if (region === 'target' && bloomBlockMask.hasStroke) pruneMaskIfEmpty(bloomBlockMask);
+    invalidateBloomMasks();
+    ensureBloomVisibleFrame('field', false);
+    const layerLbl = region === 'block' ? 'block' : 'receive';
+    commitHistory(false, `Bloom ${erase ? 'erase' : 'brush'} ${layerLbl}`, true);
+  }
+  isBrushingBloomRegion = false;
+  didMutateBloomRegion = false;
+  lastBloomBrushPt = null;
   if (isPaintingFlow && didMutateFlow) {
     const lbl =
       state.bloomTool === 'flow-fast'
@@ -1971,8 +2456,8 @@ window.addEventListener('paste', (e) => {
   }
 });
 
-// --- Wheel Shortcuts on Stage (Scroll: brush size, Alt+Scroll: columns, Shift+Scroll: contrast) ---
-stageEl.addEventListener(
+// --- Wheel Shortcuts on Canvas (Scroll: brush size, Alt+Scroll: columns, Shift+Scroll: contrast) ---
+canvas.addEventListener(
   'wheel',
   (e) => {
     if (!keysOverlay.hidden || e.ctrlKey || e.metaKey) return;
@@ -2069,6 +2554,7 @@ window.addEventListener('keydown', (e) => {
     compareMode = !compareMode;
     ui.setCompare(compareMode);
     dirtyRender = true;
+    renderCurrentFrame();
     return;
   }
   if (action.type === 'toggle-mask-overlay') {
@@ -2115,12 +2601,14 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (action.type === 'bloom-touch') {
+    if (bloomSamPoints.length > 0) resetBloomSamSession();
     ui.openBloomSection();
     if (maskOverlay) {
       maskOverlay = false;
       ui.setMaskOverlay(false);
     }
     ui.syncFromState();
+    syncBloomRegionUI();
     syncTimelineVisibility();
     if (action.commit) {
       bloomFrameIdx = 0;
@@ -2136,7 +2624,11 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (action.type === 'state') {
+    if (state.bloomTool !== 'region-sam' && bloomSamPoints.length > 0) {
+      resetBloomSamSession();
+    }
     ui.syncFromState();
+    syncBloomRegionUI();
     if (action.gridDirty) invalidateGridCache();
     else dirtyRender = true;
     if (action.commit) commitHistory(false, action.label || 'Edit');

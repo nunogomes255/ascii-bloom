@@ -49,8 +49,6 @@ export const STYLE_PRESETS = {
       bgColor: '#050505',
       dither: 'bayer',
       invert: false,
-      maskEnabled: true,
-      maskMode: 'keep-subject',
       bloomEnabled: true,
       bloomRevealMode: 'ascii-to-photo',
       bloomSpread: 'organic-object',
@@ -179,7 +177,9 @@ export const DEFAULT_CONVERTER_STATE = {
   bloomDuration: 3.0,
   bloomEndHold: 1.2,
   bloomFps: 15,
-  bloomTool: 'touch', // 'none' | 'touch' | 'sam' | 'flow-fast' | 'flow-slow' | 'flow-erase'
+  bloomRegion: 'target', // 'target' (receive bloom) | 'block' (never bloom / stay ASCII)
+  bloomTargetMode: 'only', // 'only' (keep outside ASCII) | 'priority' (fill targets first, then spill)
+  bloomTool: 'touch', // 'none' | 'touch' | 'region-sam' | 'region-paint' | 'region-erase' | 'region-lasso' | 'region-wand' | 'flow-fast' | 'flow-slow' | 'flow-erase'
 
   // Playback / Media
   frameStep: 1,

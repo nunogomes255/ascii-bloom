@@ -179,7 +179,17 @@ export function applyKeyShortcut(state, ev) {
       label: state.maskEnabled ? 'Mask: on' : 'Mask: off',
     };
   }
+  // Context-aware mask/region tools: when actively editing Bloom Targets/Block, B/E/L/W/S switch Bloom region tools!
+  const editingBloomRegion = Boolean(
+    state.bloomEnabled && typeof state.bloomTool === 'string' && state.bloomTool.startsWith('region-')
+  );
+  const regionTag = state.bloomRegion === 'block' ? 'Bloom block' : 'Bloom receive';
+
   if (lower === 'b') {
+    if (editingBloomRegion) {
+      state.bloomTool = 'region-paint';
+      return { type: 'state', gridDirty: false, commit: false, label: `${regionTag}: brush` };
+    }
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'paint';
@@ -187,6 +197,10 @@ export function applyKeyShortcut(state, ev) {
     return { type: 'state', gridDirty: false, commit: wasOff, label: 'Mask tool: brush' };
   }
   if (lower === 'e') {
+    if (editingBloomRegion) {
+      state.bloomTool = 'region-erase';
+      return { type: 'state', gridDirty: false, commit: false, label: `${regionTag}: erase` };
+    }
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'erase';
@@ -194,6 +208,10 @@ export function applyKeyShortcut(state, ev) {
     return { type: 'state', gridDirty: false, commit: wasOff, label: 'Mask tool: erase' };
   }
   if (lower === 'l') {
+    if (editingBloomRegion) {
+      state.bloomTool = 'region-lasso';
+      return { type: 'state', gridDirty: false, commit: false, label: `${regionTag}: lasso` };
+    }
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'lasso';
@@ -201,6 +219,10 @@ export function applyKeyShortcut(state, ev) {
     return { type: 'state', gridDirty: false, commit: wasOff, label: 'Mask tool: lasso' };
   }
   if (lower === 'w') {
+    if (editingBloomRegion) {
+      state.bloomTool = 'region-wand';
+      return { type: 'state', gridDirty: false, commit: false, label: `${regionTag}: wand` };
+    }
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'wand';
@@ -208,6 +230,10 @@ export function applyKeyShortcut(state, ev) {
     return { type: 'state', gridDirty: false, commit: wasOff, label: 'Mask tool: wand' };
   }
   if (lower === 's') {
+    if (editingBloomRegion) {
+      state.bloomTool = 'region-sam';
+      return { type: 'state', gridDirty: false, commit: false, label: `${regionTag}: SAM` };
+    }
     const wasOff = !state.maskEnabled;
     state.maskEnabled = true;
     state.maskTool = 'sam';

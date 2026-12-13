@@ -185,6 +185,8 @@ export function exportConvertedPng(media, frameIndex, state, opts = {}) {
       cellAspect: opts.cellAspect,
       autoBounds: opts.autoBounds,
       mask: opts.mask,
+      targetMask: opts.bloom.targetMask || null,
+      blockMask: opts.bloom.blockMask || null,
       transparentBg: Boolean(state.exportTransparent),
     });
     const scratch = document.createElement('canvas');
@@ -244,6 +246,8 @@ export async function copyConvertedPng(media, frameIndex, state, opts = {}) {
       cellAspect: opts.cellAspect,
       autoBounds: opts.autoBounds,
       mask: opts.mask,
+      targetMask: opts.bloom.targetMask || null,
+      blockMask: opts.bloom.blockMask || null,
       transparentBg: Boolean(state.exportTransparent),
     });
     const scratch = document.createElement('canvas');
@@ -318,6 +322,8 @@ export async function exportConvertedGif(media, state, opts = {}, onProgress = n
           cellAspect: opts.cellAspect,
           autoBounds: opts.autoBounds,
           mask: opts.mask,
+          targetMask: opts.bloom.targetMask || null,
+          blockMask: opts.bloom.blockMask || null,
         });
         if (layerCache.size > 12) layerCache.clear();
         layerCache.set(srcIdx, cached);
@@ -433,6 +439,8 @@ export async function exportConvertedMp4(media, state, opts = {}, onProgress = n
       cellAspect: opts.cellAspect,
       autoBounds: opts.autoBounds,
       mask: opts.mask,
+      targetMask: opts.bloom.targetMask || null,
+      blockMask: opts.bloom.blockMask || null,
     });
   }
 
@@ -447,6 +455,8 @@ export async function exportConvertedMp4(media, state, opts = {}, onProgress = n
           cellAspect: opts.cellAspect,
           autoBounds: opts.autoBounds,
           mask: opts.mask,
+          targetMask: opts.bloom.targetMask || null,
+          blockMask: opts.bloom.blockMask || null,
         });
       }
       const arrival =

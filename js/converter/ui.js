@@ -12,16 +12,21 @@ export function createConverterUI(state, handlers) {
     stage: $('stage'),
     fileInput: $('file-input'),
     btnOpen: $('btn-open'),
-    btnOpenDrawer: $('btn-open-drawer'),
     btnCompare: $('btn-compare'),
     btnZoom: $('btn-zoom'),
     btnPlay: $('btn-play'),
     iconPlay: $('icon-play'),
     btnUndo: $('btn-undo'),
+    btnRedo: $('btn-redo'),
     btnLoadSample: $('btn-load-sample'),
     btnReset: $('btn-reset'),
     toast: $('toast'),
 
+    drawerScroll: $('drawer-scroll'),
+    secEngine: $('sec-engine'),
+    secColor: $('sec-color'),
+    secExport: $('sec-export'),
+    mobileJumpBtns: Array.from(document.querySelectorAll('.mobile-jump-btn')),
     presetBtns: Array.from(document.querySelectorAll('#preset-strip .preset-btn')),
 
     convTimeline: $('conv-timeline'),
@@ -121,7 +126,22 @@ export function createConverterUI(state, handlers) {
     ctrlBloomHug: $('ctrl-bloom-hug'),
     valBloomHug: $('val-bloom-hug'),
     btnBloomTouch: $('btn-bloom-touch'),
+    ctrlBloomTargetMode: $('ctrl-bloom-target-mode'),
+    btnBloomLayerTarget: $('btn-bloom-layer-target'),
+    btnBloomLayerBlock: $('btn-bloom-layer-block'),
     btnBloomSam: $('btn-bloom-sam'),
+    btnBloomBrush: $('btn-bloom-brush'),
+    btnBloomErase: $('btn-bloom-erase'),
+    btnBloomLasso: $('btn-bloom-lasso'),
+    btnBloomWand: $('btn-bloom-wand'),
+    btnBloomAuto: $('btn-bloom-auto'),
+    btnBloomSamNext: $('btn-bloom-sam-next'),
+    rowBloomBrush: $('row-bloom-brush'),
+    ctrlBloomBrush: $('ctrl-bloom-brush'),
+    valBloomBrush: $('val-bloom-brush'),
+    rowBloomWand: $('row-bloom-wand'),
+    ctrlBloomWand: $('ctrl-bloom-wand'),
+    valBloomWand: $('val-bloom-wand'),
     btnBloomFlowFast: $('btn-bloom-flow-fast'),
     btnBloomFlowSlow: $('btn-bloom-flow-slow'),
     btnBloomFlowErase: $('btn-bloom-flow-erase'),
@@ -131,7 +151,9 @@ export function createConverterUI(state, handlers) {
     bloomHint: $('bloom-hint'),
     btnBloomReplay: $('btn-bloom-replay'),
     btnBloomClearSeeds: $('btn-bloom-clear-seeds'),
-    btnBloomClearSam: $('btn-bloom-clear-sam'),
+    btnBloomFromSubject: $('btn-bloom-from-subject'),
+    btnBloomClearTarget: $('btn-bloom-clear-target'),
+    btnBloomClearBlock: $('btn-bloom-clear-block'),
     btnBloomClearFlow: $('btn-bloom-clear-flow'),
     ctrlBloomKeepSubject: $('ctrl-bloom-keep-subject'),
     ctrlBloomRipple: $('ctrl-bloom-ripple'),
@@ -146,10 +168,9 @@ export function createConverterUI(state, handlers) {
     ctrlBloomEasing: $('ctrl-bloom-easing'),
 
     histCount: $('hist-count'),
-    btnHistUndo: $('btn-hist-undo'),
-    btnHistRedo: $('btn-hist-redo'),
     historyList: $('history-list'),
 
+    rowGifOptions: $('row-gif-options'),
     ctrlExportScale: $('ctrl-export-scale'),
     ctrlExportColors: $('ctrl-export-colors'),
     btnExportGif: $('btn-export-gif'),
@@ -278,13 +299,24 @@ export function createConverterUI(state, handlers) {
     els.valMaskFeather.textContent = String(state.maskFeather);
     els.ctrlMaskEdgeSnap.checked = Boolean(state.maskEdgeSnap);
 
-    const toolHints = {
-      paint: 'drag to brush · scroll resizes · q show mask',
-      erase: 'drag to erase · scroll resizes · q show mask',
-      lasso: 'drag loop around subject · alt+drag subtracts',
-      wand: 'click region to select · alt+click subtracts',
-      sam: 'left-click + subject · right-click / alt - bg',
-    };
+    const isTouchUi =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(max-width: 820px), (pointer: coarse)')?.matches);
+    const toolHints = isTouchUi
+      ? {
+          paint: 'drag to brush · use slider to resize',
+          erase: 'drag to erase · use slider to resize',
+          lasso: 'drag loop around subject',
+          wand: 'tap region to select',
+          sam: 'tap subject to select',
+        }
+      : {
+          paint: 'drag to brush · scroll resizes · q show mask',
+          erase: 'drag to erase · scroll resizes · q show mask',
+          lasso: 'drag loop around subject · alt+drag subtracts',
+          wand: 'click region to select · alt+click subtracts',
+          sam: 'left-click + subject · right-click / alt - bg',
+        };
     els.maskHint.textContent = toolHints[state.maskTool] || toolHints.paint;
 
     // Color Bloom controls
@@ -304,20 +336,64 @@ export function createConverterUI(state, handlers) {
     els.ctrlBloomHug.value = String(state.bloomHugStrength);
     els.valBloomHug.textContent = String(state.bloomHugStrength);
 
+    els.ctrlBloomTargetMode.value = state.bloomTargetMode || 'only';
+    const isTargetLayer = (state.bloomRegion || 'target') !== 'block';
+    els.btnBloomLayerTarget.classList.toggle('active-target', isTargetLayer);
+    els.btnBloomLayerTarget.setAttribute('aria-selected', String(isTargetLayer));
+    els.btnBloomLayerBlock.classList.toggle('active-block', !isTargetLayer);
+    els.btnBloomLayerBlock.setAttribute('aria-selected', String(!isTargetLayer));
+
     els.btnBloomTouch.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'touch');
-    els.btnBloomSam.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'sam');
+    els.btnBloomSam.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'region-sam');
+    els.btnBloomBrush.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'region-paint');
+    els.btnBloomErase.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'region-erase');
+    els.btnBloomLasso.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'region-lasso');
+    els.btnBloomWand.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'region-wand');
     els.btnBloomFlowFast.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'flow-fast');
     els.btnBloomFlowSlow.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'flow-slow');
     els.btnBloomFlowErase.classList.toggle('active-tool', bloomToolActive && state.bloomTool === 'flow-erase');
 
-    const bloomHints = {
-      touch: 'click points or drag touch line · right-click removes',
-      sam: 'left-click object to fill first · right-click excludes',
-      'flow-fast': 'drag fast color highway (cyan) · scroll resizes',
-      'flow-slow': 'drag slow barrier wall (amber) · scroll resizes',
-      'flow-erase': 'drag to erase painted flow back to neutral',
-      none: 'pick Touch, SAM object, or Flow brush to edit bloom',
-    };
+    const bloomNeedsBrush =
+      bloomToolActive &&
+      (state.bloomTool === 'region-paint' ||
+        state.bloomTool === 'region-erase' ||
+        state.bloomTool.startsWith('flow-'));
+    els.rowBloomBrush.hidden = !bloomNeedsBrush;
+    els.ctrlBloomBrush.value = String(state.maskBrush);
+    els.valBloomBrush.textContent = String(state.maskBrush);
+    els.rowBloomWand.hidden = !(bloomToolActive && state.bloomTool === 'region-wand');
+    els.ctrlBloomWand.value = String(state.wandTolerance);
+    els.valBloomWand.textContent = String(state.wandTolerance);
+    if (!(bloomToolActive && state.bloomTool === 'region-sam')) {
+      els.btnBloomSamNext.hidden = true;
+    }
+
+    const layerWord = isTargetLayer ? 'receive' : 'block';
+    const bloomHints = isTouchUi
+      ? {
+          touch: 'tap origin points or drag contact line',
+          'region-sam': `tap object to add to ${layerWord}`,
+          'region-paint': `drag to paint ${layerWord} · use slider to resize`,
+          'region-erase': `drag to erase ${layerWord} · use slider to resize`,
+          'region-lasso': `drag loop for ${layerWord}`,
+          'region-wand': `tap region for ${layerWord}`,
+          'flow-fast': 'drag fast color highway (cyan)',
+          'flow-slow': 'drag slow barrier wall (amber)',
+          'flow-erase': 'drag to erase painted flow back to neutral',
+          none: 'pick Receive/Block tools or Touch to edit bloom',
+        }
+      : {
+          touch: 'click origin points or drag contact line · right-click removes',
+          'region-sam': `left + ${layerWord} · right / alt - · shift+click adds next object`,
+          'region-paint': `drag to paint ${layerWord} · scroll resizes · ctrl+z undo`,
+          'region-erase': `drag to erase ${layerWord} · scroll resizes · ctrl+z undo`,
+          'region-lasso': `drag loop for ${layerWord} · alt+drag subtracts`,
+          'region-wand': `click region for ${layerWord} · alt+click subtracts`,
+          'flow-fast': 'drag fast color highway (cyan) · scroll resizes',
+          'flow-slow': 'drag slow barrier wall (amber) · scroll resizes',
+          'flow-erase': 'drag to erase painted flow back to neutral',
+          none: 'pick Touch, Receive/Block tools, or Flow brush to edit bloom',
+        };
     els.bloomHint.textContent = bloomHints[state.bloomTool] || bloomHints.touch;
 
     els.ctrlBloomKeepSubject.checked = Boolean(state.bloomKeepSubject);
@@ -391,8 +467,45 @@ export function createConverterUI(state, handlers) {
     els.ctrlBloomShowFlow.checked = Boolean(active);
   }
 
-  function openBloomSection() {
+  function setBloomRegionStatus({ hasTarget = false, hasBlock = false, samPointCount = 0 } = {}) {
+    els.btnBloomLayerTarget.classList.toggle('has-mask', Boolean(hasTarget));
+    els.btnBloomLayerBlock.classList.toggle('has-mask', Boolean(hasBlock));
+    const showNext = Boolean(
+      state.bloomEnabled && state.bloomTool === 'region-sam' && samPointCount > 0
+    );
+    els.btnBloomSamNext.hidden = !showNext;
+  }
+
+  function openBloomSection(collapseOthers = false) {
     if (els.secBloom) els.secBloom.open = true;
+    if (collapseOthers) {
+      if (els.secEngine) els.secEngine.open = false;
+      if (els.secColor) els.secColor.open = false;
+    }
+    if (els.secBloom && els.drawerScroll) {
+      requestAnimationFrame(() => {
+        els.secBloom.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+  }
+
+  function setActivePreset(presetKey) {
+    for (const btn of els.presetBtns) {
+      const match = Boolean(presetKey && btn.dataset.preset === presetKey);
+      btn.classList.toggle('active', match);
+      btn.setAttribute('aria-pressed', String(match));
+    }
+  }
+
+  function setExportMode(isAnimated) {
+    if (els.rowGifOptions) els.rowGifOptions.hidden = !isAnimated;
+    els.btnExportGif.classList.toggle('primary-btn', isAnimated);
+    els.btnExportGif.classList.toggle('export-cta-top', isAnimated);
+    els.btnExportGif.classList.toggle('secondary-btn', !isAnimated);
+
+    els.btnExportPng.classList.toggle('primary-btn', !isAnimated);
+    els.btnExportPng.classList.toggle('export-cta-top', !isAnimated);
+    els.btnExportPng.classList.toggle('secondary-btn', isAnimated);
   }
 
   function setTimelineFrames(frameCount, hasMediaAnim = false) {
@@ -402,12 +515,12 @@ export function createConverterUI(state, handlers) {
     els.rowAnimControls.hidden = !hasMediaAnim;
     els.stage.classList.toggle('static-media', !isAnim);
     els.ctrlFrameScrub.max = String(Math.max(0, frameCount - 1));
+    setExportMode(Boolean(state.bloomEnabled || hasMediaAnim || isAnim));
   }
 
   function setUndoState(canUndo, canRedo = false) {
     els.btnUndo.disabled = !canUndo;
-    els.btnHistUndo.disabled = !canUndo;
-    els.btnHistRedo.disabled = !canRedo;
+    if (els.btnRedo) els.btnRedo.disabled = !canRedo;
   }
 
   function renderHistory(items, canUndo, canRedo) {
@@ -461,6 +574,7 @@ export function createConverterUI(state, handlers) {
       els.bloomAiProgressFill.style.width = pct;
       if (label) els.bloomAiStatus.textContent = label;
       els.btnBloomSam.disabled = visible;
+      if (els.btnBloomAuto) els.btnBloomAuto.disabled = visible;
     }
   }
 
@@ -498,7 +612,6 @@ export function createConverterUI(state, handlers) {
   // Top HUD & file triggers
   const triggerOpen = () => els.fileInput.click();
   els.btnOpen.addEventListener('click', triggerOpen);
-  els.btnOpenDrawer.addEventListener('click', triggerOpen);
   els.fileInput.addEventListener('change', () => {
     const file = els.fileInput.files?.[0];
     els.fileInput.value = '';
@@ -509,10 +622,24 @@ export function createConverterUI(state, handlers) {
   els.btnZoom.addEventListener('click', () => handlers.onCycleZoom());
   els.btnPlay.addEventListener('click', () => handlers.onTogglePlay());
   els.btnUndo.addEventListener('click', () => handlers.onUndo());
-  els.btnHistUndo.addEventListener('click', () => handlers.onUndo());
-  els.btnHistRedo.addEventListener('click', () => handlers.onRedo());
+  els.btnRedo.addEventListener('click', () => handlers.onRedo());
   els.btnLoadSample.addEventListener('click', () => handlers.onLoadSample());
   els.btnReset.addEventListener('click', () => handlers.onReset());
+
+  for (const btn of els.mobileJumpBtns) {
+    btn.addEventListener('click', () => {
+      const target = document.getElementById(btn.dataset.jump);
+      if (!target || !els.drawerScroll) return;
+      target.open = true;
+      for (const b of els.mobileJumpBtns) b.classList.toggle('active', b === btn);
+      requestAnimationFrame(() => {
+        const containerRect = els.drawerScroll.getBoundingClientRect();
+        const targetRect = target.getBoundingClientRect();
+        const top = targetRect.top - containerRect.top + els.drawerScroll.scrollTop;
+        els.drawerScroll.scrollTo({ top: Math.max(0, top), behavior: 'auto' });
+      });
+    });
+  }
 
   for (const btn of els.presetBtns) {
     btn.addEventListener('click', () => handlers.onApplyPreset(btn.dataset.preset));
@@ -744,6 +871,28 @@ export function createConverterUI(state, handlers) {
     (v) => `Hug strength: ${v}`
   );
 
+  els.ctrlBloomTargetMode.addEventListener('change', () => {
+    state.bloomTargetMode = els.ctrlBloomTargetMode.value;
+    syncFromState();
+    handlers.onBloomTargetModeChange();
+    handlers.onCommitHistory(
+      `Bloom targets: ${state.bloomTargetMode === 'only' ? 'only selected' : 'first then spill'}`
+    );
+  });
+
+  const pickBloomLayer = (layer) => {
+    state.bloomEnabled = true;
+    const changed = state.bloomRegion !== layer;
+    state.bloomRegion = layer;
+    if (!state.bloomTool || !state.bloomTool.startsWith('region-')) {
+      state.bloomTool = 'region-sam';
+    }
+    syncFromState();
+    handlers.onBloomRegionChange(layer, changed);
+  };
+  els.btnBloomLayerTarget.addEventListener('click', () => pickBloomLayer('target'));
+  els.btnBloomLayerBlock.addEventListener('click', () => pickBloomLayer('block'));
+
   const pickBloomTool = (tool) => {
     state.bloomEnabled = true;
     // Clicking an already-active bloom tool toggles it off cleanly so pins/overlays hide for clean preview
@@ -752,14 +901,25 @@ export function createConverterUI(state, handlers) {
     handlers.onBloomToolChange(state.bloomTool);
   };
   els.btnBloomTouch.addEventListener('click', () => pickBloomTool('touch'));
-  els.btnBloomSam.addEventListener('click', () => pickBloomTool('sam'));
+  els.btnBloomSam.addEventListener('click', () => pickBloomTool('region-sam'));
+  els.btnBloomBrush.addEventListener('click', () => pickBloomTool('region-paint'));
+  els.btnBloomErase.addEventListener('click', () => pickBloomTool('region-erase'));
+  els.btnBloomLasso.addEventListener('click', () => pickBloomTool('region-lasso'));
+  els.btnBloomWand.addEventListener('click', () => pickBloomTool('region-wand'));
+  els.btnBloomAuto.addEventListener('click', () => handlers.onBloomAutoDetect());
+  els.btnBloomSamNext.addEventListener('click', () => handlers.onBloomSamNextObject());
   els.btnBloomFlowFast.addEventListener('click', () => pickBloomTool('flow-fast'));
   els.btnBloomFlowSlow.addEventListener('click', () => pickBloomTool('flow-slow'));
   els.btnBloomFlowErase.addEventListener('click', () => pickBloomTool('flow-erase'));
 
+  bindRange(els.ctrlBloomBrush, 'maskBrush', (v) => parseInt(v, 10), () => handlers.onRenderOnly(), (v) => `Brush: ${v}`);
+  bindRange(els.ctrlBloomWand, 'wandTolerance', (v) => parseInt(v, 10), () => {}, (v) => `Wand tol: ${v}`);
+
   els.btnBloomReplay.addEventListener('click', () => handlers.onBloomReplay());
   els.btnBloomClearSeeds.addEventListener('click', () => handlers.onBloomClearSeeds());
-  els.btnBloomClearSam.addEventListener('click', () => handlers.onBloomClearSam());
+  els.btnBloomFromSubject.addEventListener('click', () => handlers.onBloomFromSubject());
+  els.btnBloomClearTarget.addEventListener('click', () => handlers.onBloomClearTarget());
+  els.btnBloomClearBlock.addEventListener('click', () => handlers.onBloomClearBlock());
   els.btnBloomClearFlow.addEventListener('click', () => handlers.onBloomClearFlow());
 
   els.ctrlBloomKeepSubject.addEventListener('change', () => {
@@ -860,7 +1020,10 @@ export function createConverterUI(state, handlers) {
     setZoom,
     setMaskOverlay,
     setBloomFlowOverlay,
+    setBloomRegionStatus,
     openBloomSection,
+    setActivePreset,
+    setExportMode,
     setTimelineFrames,
     setUndoState,
     renderHistory,

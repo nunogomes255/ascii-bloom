@@ -737,3 +737,212 @@ test('Streaming GIF encoder builds valid multi-frame GIF89a without buffering al
   assert.equal(decoded.height, 64);
   assert.equal(decoded.frames.length, 6);
 });
+
+test('Color Bloom Receive Targets (only & priority) and Block barriers (water-around-rock + enclosed fallback)', () => {
+  const w = 128;
+  const h = 128;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  // Two separate warm objects: Left obj x in [12..44], Right obj x in [84..116], dark bg in between
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const inLeft = x >= 12 && x <= 44 && y >= 24 && y <= 104;
+      const inRight = x >= 84 && x <= 116 && y >= 24 && y <= 104;
+      const o = (y * w + x) * 4;
+      rgba[o] = inLeft ? 235 : inRight ? 210 : 16;
+      rgba[o + 1] = inLeft ? 150 : inRight ? 110 : 18;
+      rgba[o + 2] = inLeft ? 60 : inRight ? 80 : 24;
+      rgba[o + 3] = 255;
+    }
+  }
+
+  const leftMask = new Uint8Array(w * h);
+  const rightMask = new Uint8Array(w * h);
+  const bothMask = new Uint8Array(w * h);
+  for (let y = 24; y <= 104; y++) {
+    for (let x = 12; x <= 44; x++) {
+      leftMask[y * w + x] = 255;
+      bothMask[y * w + x] = 255;
+    }
+    for (let x = 84; x <= 116; x++) {
+      rightMask[y * w + x] = 255;
+      bothMask[y * w + x] = 255;
+    }
+  }
+
+  // 1. Origin on Left object, Target = Right object ONLY -> sweeps Right from its left edge to right edge!
+  const seedOnLeft = [{ type: 'point', nx: 28 / w, ny: 64 / h }];
+  const onlyRightField = computeBloomArrivalField(rgba, w, h, seedOnLeft, {
+    spread: 'organic-object',
+    hugStrength: 65,
+    targetAlpha: rightMask,
+    targetW: w,
+    targetH: h,
+    targetMode: 'only',
+  });
+  assert.ok(onlyRightField, 'Expected valid field when origin lies outside target');
+  const tRightNear = onlyRightField.field[64 * w + 86]; // left edge of right obj (closest to origin)
+  const tRightMidFar = onlyRightField.field[64 * w + 114]; // middle-right edge (30px from entry)
+  const tRightCornerFar = Math.max(
+    onlyRightField.field[26 * w + 114],
+    onlyRightField.field[102 * w + 114]
+  ); // far right corners (~48px from entry)
+  assert.ok(
+    tRightNear < 0.2 && tRightMidFar > tRightNear + 0.25 && tRightCornerFar > 0.75,
+    `Right target should sweep smoothly from left edge (${tRightNear.toFixed(3)}) -> mid-right (${tRightMidFar.toFixed(3)}) -> far corner (${tRightCornerFar.toFixed(3)})`
+  );
+
+  // Verify compositor keeps outside background strictly `beforeBuf` at progress=1 across ALL 4 edge styles
+  const beforeBuf = new Uint8ClampedArray(w * h * 4);
+  const afterBuf = new Uint8ClampedArray(w * h * 4);
+  const sparkBuf = new Uint8ClampedArray(w * h * 4);
+  const outBuf = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    const o = i * 4;
+    beforeBuf[o] = 24; beforeBuf[o + 1] = 24; beforeBuf[o + 2] = 24; beforeBuf[o + 3] = 255;
+    afterBuf[o] = 230; afterBuf[o + 1] = 120; afterBuf[o + 2] = 50; afterBuf[o + 3] = 255;
+    sparkBuf[o] = 250; sparkBuf[o + 1] = 200; sparkBuf[o + 2] = 90; sparkBuf[o + 3] = 255;
+  }
+
+  for (const edgeStyle of VALID_BLOOM_EDGES) {
+    compositeBloomBuffers(
+      outBuf,
+      w,
+      h,
+      onlyRightField,
+      { progress: 1 },
+      { beforeBuf, afterBuf, sparkBuf, photoBuf: afterBuf, bloomAllowAlpha: rightMask },
+      { edgeStyle, edgeWidth: 0.12, revealMode: 'ascii-to-photo' }
+    );
+    // Inside right target -> full color (230)
+    assert.equal(outBuf[(64 * w + 100) * 4], 230, `Target center must reach afterBuf in ${edgeStyle}`);
+    // Middle gap & top-left background -> strictly beforeBuf (24), zero edge bleed!
+    assert.equal(outBuf[(64 * w + 64) * 4], 24, `Middle gap must stay beforeBuf in ${edgeStyle}`);
+    assert.equal(outBuf[(4 * w + 4) * 4], 24, `Background corner must stay beforeBuf in ${edgeStyle}`);
+  }
+
+  // 2. Two disconnected targets (both cats) with 1 origin on Left -> Left finishes before Right!
+  const bothOnlyField = computeBloomArrivalField(rgba, w, h, seedOnLeft, {
+    spread: 'object',
+    hugStrength: 70,
+    targetAlpha: bothMask,
+    targetW: w,
+    targetH: h,
+    targetMode: 'only',
+  });
+  const tLeftMid = bothOnlyField.field[64 * w + 36];
+  const tRightMid = bothOnlyField.field[64 * w + 100];
+  assert.ok(
+    tLeftMid < tRightMid - 0.15,
+    `Disconnected multi-target order failed: left=${tLeftMid.toFixed(3)} vs right=${tRightMid.toFixed(3)}`
+  );
+
+  // 3. 'priority' mode with 2 disconnected targets: BOTH finish <= 0.36, background waits >= 0.36
+  const bothPrioField = computeBloomArrivalField(rgba, w, h, seedOnLeft, {
+    spread: 'object',
+    hugStrength: 60,
+    targetAlpha: bothMask,
+    targetW: w,
+    targetH: h,
+    targetMode: 'priority',
+  });
+  assert.ok(
+    bothPrioField.field[64 * w + 114] <= 0.361,
+    `Second disconnected target must finish in stage 1 (<=0.36), got ${bothPrioField.field[64 * w + 114]}`
+  );
+  assert.ok(
+    bothPrioField.field[64 * w + 64] >= 0.359,
+    `Background gap must wait for stage 2 (>=0.36), got ${bothPrioField.field[64 * w + 64]}`
+  );
+
+  // 4. Block barrier physics: wave flows AROUND a vertical Block wall (radial & object)
+  // Wall at x in [56..68], y in [22..106] (open channels at top y < 22 and bottom y > 106)
+  const wallBlock = new Uint8Array(w * h);
+  for (let y = 22; y <= 106; y++) {
+    for (let x = 56; x <= 68; x++) {
+      wallBlock[y * w + x] = 255;
+    }
+  }
+  const seedLeftCenter = [{ type: 'point', nx: 40 / w, ny: 64 / h }];
+  const blockField = computeBloomArrivalField(rgba, w, h, seedLeftCenter, {
+    spread: 'radial',
+    blockAlpha: wallBlock,
+    blockW: w,
+    blockH: h,
+  });
+  // Pixel right behind middle of wall (x=76, y=64) has Euclidean dist 36 from (40,64),
+  // whereas pixel at top-right gap (x=76, y=18) has Euclidean dist 58 — yet because the wave
+  // flows AROUND the wall, the top-right gap MUST arrive strictly EARLIER than behind the wall center!
+  const tGapTop = blockField.field[18 * w + 76];
+  const tBehindWall = blockField.field[64 * w + 76];
+  assert.ok(
+    tGapTop < tBehindWall,
+    `Wave must flow around block wall: top gap (${tGapTop.toFixed(3)}) must arrive before behind-wall center (${tBehindWall.toFixed(3)})`
+  );
+
+  // 5. Enclosed unblocked island (closed Block donut) + seed inside Block stays 100% finite
+  const donutBlock = new Uint8Array(w * h);
+  for (let y = 30; y <= 98; y++) {
+    for (let x = 30; x <= 98; x++) {
+      const isBorder = x < 40 || x > 88 || y < 40 || y > 88;
+      if (isBorder) donutBlock[y * w + x] = 255;
+    }
+  }
+  const enclosedField = computeBloomArrivalField(rgba, w, h, [{ type: 'point', nx: 34 / w, ny: 64 / h }], {
+    spread: 'organic-object',
+    hugStrength: 50,
+    blockAlpha: donutBlock,
+    blockW: w,
+    blockH: h,
+  });
+  assert.ok(enclosedField, 'Enclosed block donut must produce valid field');
+  for (let i = 0; i < enclosedField.field.length; i++) {
+    assert.ok(Number.isFinite(enclosedField.field[i]), `Non-finite arrival at ${i}`);
+  }
+  // Center inside enclosed donut must be reachable (<= 1.0)
+  assert.ok(enclosedField.field[64 * w + 64] <= 1.0 && enclosedField.field[64 * w + 64] >= 0);
+
+  // 6. Block strictly overrides Keep subject in color (blocked pixel stays beforeBuf even if subjectAlpha=255)
+  const subjOverlap = new Uint8Array(w * h);
+  subjOverlap[64 * w + 60] = 255;
+  const allowAllExceptWall = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) allowAllExceptWall[i] = wallBlock[i] ? 0 : 255;
+  compositeBloomBuffers(
+    outBuf,
+    w,
+    h,
+    blockField,
+    { progress: 1 },
+    {
+      beforeBuf,
+      afterBuf,
+      sparkBuf,
+      photoBuf: afterBuf,
+      subjectAlpha: subjOverlap,
+      bloomAllowAlpha: allowAllExceptWall,
+      bloomBlockAlpha: wallBlock,
+    },
+    { edgeStyle: 'spark', edgeWidth: 0.1, revealMode: 'ascii-to-photo', keepSubject: true }
+  );
+  assert.equal(
+    outBuf[(64 * w + 60) * 4],
+    24,
+    'Blocked pixel must stay beforeBuf even when Keep subject in color overlaps it'
+  );
+
+  // 7. Context-aware B/E/L/W/S shortcuts while editing Bloom Region tools
+  const stBloom = createConverterState({
+    bloomEnabled: true,
+    bloomRegion: 'block',
+    bloomTool: 'region-sam',
+  });
+  applyKeyShortcut(stBloom, { key: 'b' });
+  assert.equal(stBloom.bloomTool, 'region-paint');
+  applyKeyShortcut(stBloom, { key: 'e' });
+  assert.equal(stBloom.bloomTool, 'region-erase');
+  applyKeyShortcut(stBloom, { key: 'l' });
+  assert.equal(stBloom.bloomTool, 'region-lasso');
+  applyKeyShortcut(stBloom, { key: 'w' });
+  assert.equal(stBloom.bloomTool, 'region-wand');
+  applyKeyShortcut(stBloom, { key: 's' });
+  assert.equal(stBloom.bloomTool, 'region-sam');
+});

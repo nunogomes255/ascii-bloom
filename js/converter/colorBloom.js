@@ -36,6 +36,7 @@ export const VALID_BLOOM_SPREADS = [
 export const VALID_BLOOM_EDGES = ['spark', 'soft', 'glow', 'ink'];
 export const VALID_BLOOM_TIMINGS = ['simultaneous', 'staggered'];
 export const VALID_BLOOM_EASINGS = ['smooth', 'swell', 'linear'];
+export const VALID_BLOOM_TARGET_MODES = ['only', 'priority'];
 
 function clamp(v, min, max) {
   return v < min ? min : v > max ? max : v;
@@ -398,6 +399,31 @@ export function resampleByteMask(src, mw, mh, w, h) {
   if (!src || !mw || !mh) return null;
   if (mw === w && mh === h) return src;
   const out = new Uint8Array(w * h);
+  if (mw >= w && mh >= h) {
+    // Area-average downsample so thin brush strokes & walls don't vanish or pinhole-leak
+    const scaleX = mw / w;
+    const scaleY = mh / h;
+    for (let y = 0; y < h; y++) {
+      const sy0 = Math.floor(y * scaleY);
+      const sy1 = Math.min(mh - 1, Math.max(sy0, Math.ceil((y + 1) * scaleY) - 1));
+      const dRow = y * w;
+      for (let x = 0; x < w; x++) {
+        const sx0 = Math.floor(x * scaleX);
+        const sx1 = Math.min(mw - 1, Math.max(sx0, Math.ceil((x + 1) * scaleX) - 1));
+        let sum = 0;
+        let cnt = 0;
+        for (let sy = sy0; sy <= sy1; sy++) {
+          const sRow = sy * mw;
+          for (let sx = sx0; sx <= sx1; sx++) {
+            sum += src[sRow + sx];
+            cnt++;
+          }
+        }
+        out[dRow + x] = cnt > 0 ? Math.round(sum / cnt) : 0;
+      }
+    }
+    return out;
+  }
   for (let y = 0; y < h; y++) {
     const sy = Math.min(mh - 1, Math.floor(((y + 0.5) * mh) / h));
     const sRow = sy * mw;
@@ -458,14 +484,14 @@ function rasterizeSeeds(seeds, w, h) {
  */
 class MinHeap {
   constructor(capacity = 4096) {
-    this.keys = new Float32Array(capacity);
+    this.keys = new Float64Array(capacity);
     this.vals = new Int32Array(capacity);
     this.size = 0;
   }
 
   _grow() {
     const nextCap = this.keys.length * 2;
-    const nk = new Float32Array(nextCap);
+    const nk = new Float64Array(nextCap);
     const nv = new Int32Array(nextCap);
     nk.set(this.keys);
     nv.set(this.vals);
@@ -549,11 +575,86 @@ function sampleSeedRefColors(entries, rgb, w, h) {
 }
 
 /**
+ * If a user places a touch seed inside a Blocked region, escape to the nearest unblocked rim
+ * pixel(s) via BFS so the wave still radiates smoothly outward around the blocked object.
+ */
+function escapeBlockedSeeds(entries, w, h, blockMask) {
+  if (!blockMask || !entries.length) return entries;
+  const out = [];
+  const seenOut = new Uint8Array(w * h);
+  let anyBlocked = false;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (blockMask[e.idx] < 128) {
+      if (!seenOut[e.idx]) {
+        seenOut[e.idx] = 1;
+        out.push(e);
+      }
+    } else {
+      anyBlocked = true;
+    }
+  }
+  if (!anyBlocked) return entries;
+
+  const n = w * h;
+  const visited = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  const qDist = new Int32Array(n);
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (blockMask[e.idx] < 128) continue;
+    visited.fill(0);
+    let head = 0;
+    let tail = 0;
+    visited[e.idx] = 1;
+    queue[tail] = e.idx;
+    qDist[tail] = 0;
+    tail++;
+    let foundDist = -1;
+
+    while (head < tail) {
+      const cur = queue[head];
+      const d = qDist[head];
+      head++;
+      if (foundDist >= 0 && d > foundDist) break;
+
+      const cx = cur % w;
+      const cy = (cur - cx) / w;
+      for (let k = 0; k < 4; k++) {
+        const nx = cx + DX8[k];
+        const ny = cy + DY8[k];
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+        const ni = ny * w + nx;
+        if (visited[ni]) continue;
+        visited[ni] = 1;
+        if (blockMask[ni] < 128) {
+          foundDist = d + 1;
+          if (!seenOut[ni]) {
+            seenOut[ni] = 1;
+            out.push({ idx: ni, x: nx, y: ny, seedIdx: e.seedIdx, initDist: (e.initDist || 0) + d + 1 });
+          }
+        } else if (foundDist < 0) {
+          queue[tail] = ni;
+          qDist[tail] = d + 1;
+          tail++;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Multi-source 8-connected Dijkstra supporting:
  * - Noise-floor gated super-linear image edge walls (`hugStrength01`)
  * - Seed-color region affinity (races across touched object before crossing silhouette!)
  * - Turbulent organic vein/tendril travel modulation (`noiseField`, `turbulence`)
  * - Manual FlowMap highway/barrier multipliers (`flowData`)
+ * - Hard Block barriers (`blockMask`, wave flows strictly around like water around a rock,
+ *   with automatic high-cost bridge fallback ONLY for completely enclosed unblocked islands)
+ * - Soft target-region preference (`preferMask`, prefers staying inside targets while still
+ *   bridging across empty space between disconnected target objects)
  */
 function runGeodesicDijkstra(
   w,
@@ -566,12 +667,38 @@ function runGeodesicDijkstra(
   restrictMask = null,
   noiseField = null,
   turbulence = 0,
-  seedRefColors = null
+  seedRefColors = null,
+  blockMask = null,
+  preferMask = null,
+  baseDist = null
 ) {
   const n = w * h;
-  const dist = new Float32Array(n);
-  dist.fill(Infinity);
+  const dist = baseDist ? new Float64Array(baseDist) : new Float64Array(n);
+  if (!baseDist) dist.fill(Infinity);
   const heap = new MinHeap(Math.min(n, 8192));
+
+  // If a target mask (`restrictMask` or `preferMask`) is active, classify pixels into:
+  //   0 = outside target (smooth gap travel, no silhouette snag)
+  //   1 = 1px outer skin of target (frictionless entry, avoids 3x3 Gaussian bg-blur rim stall)
+  //   2 = target interior (full edge hugging & feature awareness)
+  const zoneMask = restrictMask || preferMask || null;
+  let targetZone = null;
+  if (zoneMask) {
+    targetZone = new Uint8Array(n);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        if (zoneMask[idx] < 64) continue;
+        const onRim =
+          (x > 0 && zoneMask[idx - 1] < 64) ||
+          (x < w - 1 && zoneMask[idx + 1] < 64) ||
+          (y > 0 && zoneMask[idx - w] < 64) ||
+          (y < h - 1 && zoneMask[idx + w] < 64);
+        targetZone[idx] = onRim ? 1 : 2;
+      }
+    }
+  }
 
   let flowLut = null;
   if (flowData) {
@@ -585,7 +712,7 @@ function runGeodesicDijkstra(
     }
   }
 
-  // Precompute per-pixel static cost multiplier (affinity + noise turbulence + flowMap)
+  // Precompute per-pixel static cost multiplier (affinity + noise turbulence + flowMap + preferMask)
   // so the inner 8-neighbor loop stays blazing fast (~15-30 ms on 256x256).
   const pixelCost = new Float32Array(n);
   pixelCost.fill(1);
@@ -595,7 +722,8 @@ function runGeodesicDijkstra(
 
   for (let i = 0; i < n; i++) {
     let mult = 1;
-    if (useAffinity) {
+    const isTargetInterior = !targetZone || targetZone[i] === 2;
+    if (useAffinity && isTargetInterior) {
       const o = i * 3;
       const pr = rgb[o];
       const pg = rgb[o + 1];
@@ -624,15 +752,31 @@ function runGeodesicDijkstra(
     if (flowLut) {
       mult *= flowLut[flowData[i]];
     }
+    if (preferMask && preferMask[i] < 64) {
+      // Prefer traveling along selected target bodies before crossing empty background gaps
+      mult *= 2.25;
+    }
     pixelCost[i] = mult;
   }
 
   // Steep noise-floor-gated border wall so sharp silhouettes genuinely halt the wave
   const edgeGain = hugStrength01 > 0.02 ? 155 * hugStrength01 * hugStrength01 + 18 * hugStrength01 : 0;
 
-  for (let i = 0; i < initialSeeds.length; i++) {
-    const s = initialSeeds[i];
-    if (restrictMask && restrictMask[s.idx] < 128) continue;
+  // Push any pre-existing reached pixels (for connected-island bridging passes)
+  if (baseDist) {
+    for (let i = 0; i < n; i++) {
+      if (!Number.isFinite(dist[i])) continue;
+      if (blockMask && blockMask[i] >= 128) continue;
+      if (restrictMask && restrictMask[i] < 64) continue;
+      heap.push(dist[i], i);
+    }
+  }
+
+  const effectiveSeeds = blockMask && !restrictMask ? escapeBlockedSeeds(initialSeeds, w, h, blockMask) : initialSeeds;
+  for (let i = 0; i < effectiveSeeds.length; i++) {
+    const s = effectiveSeeds[i];
+    if (restrictMask && restrictMask[s.idx] < 64) continue;
+    if (blockMask && blockMask[s.idx] >= 128) continue;
     const initD = s.initDist || 0;
     if (initD < dist[s.idx]) {
       dist[s.idx] = initD;
@@ -640,45 +784,77 @@ function runGeodesicDijkstra(
     }
   }
 
-  while (heap.size > 0) {
-    const dCur = heap.peekKey();
-    const u = heap.popVal();
-    if (dCur > dist[u]) continue;
+  const relaxHeap = (allowBlockBridge) => {
+    while (heap.size > 0) {
+      const dCur = heap.peekKey();
+      const u = heap.popVal();
+      if (dCur > dist[u]) continue;
 
-    const ux = u % w;
-    const uy = (u - ux) / w;
-    const uo = u * 3;
-    const ur = rgb ? rgb[uo] : 0;
-    const ug = rgb ? rgb[uo + 1] : 0;
-    const ub = rgb ? rgb[uo + 2] : 0;
+      const ux = u % w;
+      const uy = (u - ux) / w;
+      const uo = u * 3;
+      const ur = rgb ? rgb[uo] : 0;
+      const ug = rgb ? rgb[uo + 1] : 0;
+      const ub = rgb ? rgb[uo + 2] : 0;
 
-    for (let k = 0; k < 8; k++) {
-      const vx = ux + DX8[k];
-      const vy = uy + DY8[k];
-      if (vx < 0 || vx >= w || vy < 0 || vy >= h) continue;
-      const v = vy * w + vx;
-      if (restrictMask && restrictMask[v] < 128) continue;
+      for (let k = 0; k < 8; k++) {
+        const vx = ux + DX8[k];
+        const vy = uy + DY8[k];
+        if (vx < 0 || vx >= w || vy < 0 || vy >= h) continue;
+        const v = vy * w + vx;
+        if (restrictMask && restrictMask[v] < 64) continue;
+        const vBlocked = blockMask && blockMask[v] >= 128;
+        if (vBlocked && !allowBlockBridge) continue;
 
-      let stepCost = STEP8[k] * pixelCost[v];
-      if (edgeGain > 0) {
-        const vo = v * 3;
-        const dr = ur - rgb[vo];
-        const dg = ug - rgb[vo + 1];
-        const db = ub - rgb[vo + 2];
-        const colorDiff = Math.sqrt(2 * dr * dr + 4 * dg * dg + 3 * db * db) / 765;
-        const rawBarrier = 0.55 * colorDiff + 0.45 * edge[v];
-        // Gate out low-level ambient texture grain (< 0.09); amplify real object silhouettes
-        const excess = rawBarrier > 0.09 ? rawBarrier - 0.09 : 0;
-        if (excess > 0) {
-          stepCost *= 1 + edgeGain * (excess + excess * excess * 4.5);
+        let stepCost = STEP8[k] * pixelCost[v];
+        if (vBlocked) {
+          stepCost *= 40;
+        } else if (edgeGain > 0 && (!targetZone || (targetZone[u] === 2 && targetZone[v] === 2))) {
+          const vo = v * 3;
+          const dr = ur - rgb[vo];
+          const dg = ug - rgb[vo + 1];
+          const db = ub - rgb[vo + 2];
+          const colorDiff = Math.sqrt(2 * dr * dr + 4 * dg * dg + 3 * db * db) / 765;
+          // Couple gradient magnitude to actual u->v step contrast so interior-to-rim steps
+          // inside the same object don't stall on the outside silhouette gradient.
+          const coupledEdge = Math.min(edge[v], colorDiff * 2.2);
+          const rawBarrier = 0.55 * colorDiff + 0.45 * coupledEdge;
+          // Gate out low-level ambient texture grain (< 0.09); amplify real object silhouettes
+          const excess = rawBarrier > 0.09 ? rawBarrier - 0.09 : 0;
+          if (excess > 0) {
+            stepCost *= 1 + edgeGain * (excess + excess * excess * 4.5);
+          }
+        }
+
+        const nd = dCur + stepCost;
+        if (nd < dist[v]) {
+          dist[v] = nd;
+          heap.push(nd, v);
         }
       }
+    }
+  };
 
-      const nd = dCur + stepCost;
-      if (nd < dist[v]) {
-        dist[v] = nd;
-        heap.push(nd, v);
+  relaxHeap(false);
+
+  // Fallback bridge ONLY if a closed Block ring completely enclosed an unblocked reachable island
+  if (blockMask && !restrictMask) {
+    let hasUnreachedAllowed = false;
+    for (let i = 0; i < n; i++) {
+      if (blockMask[i] >= 128) continue;
+      if (preferMask && preferMask[i] < 64) continue;
+      if (!Number.isFinite(dist[i])) {
+        hasUnreachedAllowed = true;
+        break;
       }
+    }
+    if (hasUnreachedAllowed) {
+      for (let i = 0; i < n; i++) {
+        if (Number.isFinite(dist[i])) {
+          heap.push(dist[i], i);
+        }
+      }
+      relaxHeap(true);
     }
   }
 
@@ -687,36 +863,58 @@ function runGeodesicDijkstra(
 
 /**
  * Robustly normalize a distance field to [0, 1] using 99.2nd percentile across active pixels.
+ * When `includeMask` is provided, computes [min, p99.2] strictly over pixels with `includeMask[i] >= 64`.
  * When `balancePacing` is true (geodesic/organic modes), blends 72% linear distance with 28%
  * strictly monotonic percentile rank so dark-shadow seeds never stall the first half of the loop.
  */
-function normalizeFieldRobust(field, excludeMask = null, balancePacing = false) {
+function normalizeFieldRobust(field, excludeMask = null, balancePacing = false, includeMask = null) {
   const n = field.length;
   let minV = Infinity;
   let maxV = -Infinity;
-  const samples = [];
-  const stride = Math.max(1, Math.floor(n / 8192));
+  let activeCount = 0;
 
   for (let i = 0; i < n; i++) {
     const v = field[i];
     if (!Number.isFinite(v)) continue;
+    if (includeMask && includeMask[i] < 64) continue;
     if (excludeMask && excludeMask[i] >= 220) continue;
     if (v < minV) minV = v;
     if (v > maxV) maxV = v;
-    if (i % stride === 0) samples.push(v);
+    activeCount++;
   }
 
-  if (!Number.isFinite(minV) || !Number.isFinite(maxV) || maxV - minV < 1e-6) {
+  // Fallback if excludeMask covered everything (only when no includeMask restriction)
+  let useExclude = true;
+  if ((!Number.isFinite(minV) || !Number.isFinite(maxV) || maxV - minV < 1e-6) && !includeMask) {
+    useExclude = false;
     minV = Infinity;
     maxV = -Infinity;
-    samples.length = 0;
+    activeCount = 0;
     for (let i = 0; i < n; i++) {
       const v = field[i];
       if (!Number.isFinite(v)) continue;
       if (v < minV) minV = v;
       if (v > maxV) maxV = v;
-      if (i % stride === 0) samples.push(v);
+      activeCount++;
     }
+  }
+
+  const samples = [];
+  const stride = Math.max(1, Math.floor(activeCount / 8192));
+  let seen = 0;
+  for (let i = 0; i < n; i++) {
+    const v = field[i];
+    if (!Number.isFinite(v)) continue;
+    if (includeMask && includeMask[i] < 64) continue;
+    if (useExclude && excludeMask && excludeMask[i] >= 220) continue;
+    if (seen % stride === 0) samples.push(v);
+    seen++;
+  }
+
+  if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
+    const out = new Float32Array(n);
+    out.fill(1);
+    return out;
   }
 
   let hi = maxV;
@@ -862,6 +1060,7 @@ export function computeBloomArrivalField(srcRgba, srcW, srcH, seeds, opts = {}) 
   const seedEntries = rasterizeSeeds(seeds, w, h);
   if (seedEntries.length === 0) return null;
 
+  const n = w * h;
   const spread = opts.spread || 'organic-object';
   const hugStrength = clamp(Number(opts.hugStrength ?? 60), 0, 100) / 100;
   const staggered = opts.timing === 'staggered' && seeds.length > 1;
@@ -873,142 +1072,300 @@ export function computeBloomArrivalField(srcRgba, srcW, srcH, seeds, opts = {}) 
     opts.keepSubject && opts.subjectAlpha && opts.subjectW && opts.subjectH
       ? resampleByteMask(opts.subjectAlpha, opts.subjectW, opts.subjectH, w, h)
       : null;
-  const priorityGrid =
-    opts.priorityAlpha && opts.priorityW && opts.priorityH
-      ? resampleByteMask(opts.priorityAlpha, opts.priorityW, opts.priorityH, w, h)
+
+  // Support both new `targetAlpha` + `targetMode` and legacy `priorityAlpha` alias
+  const rawTargetSrc = opts.targetAlpha || opts.priorityAlpha || null;
+  const rawTargetW = opts.targetAlpha ? opts.targetW : opts.priorityW;
+  const rawTargetH = opts.targetAlpha ? opts.targetH : opts.priorityH;
+  const targetMode =
+    opts.targetMode || (opts.priorityAlpha && !opts.targetAlpha ? 'priority' : 'only');
+  const rawTargetGrid =
+    rawTargetSrc && rawTargetW && rawTargetH
+      ? resampleByteMask(rawTargetSrc, rawTargetW, rawTargetH, w, h)
       : null;
 
-  let hasPriority = false;
-  if (priorityGrid) {
-    for (let i = 0; i < priorityGrid.length; i++) {
-      if (priorityGrid[i] >= 128) {
-        hasPriority = true;
-        break;
+  const blockGrid =
+    opts.blockAlpha && opts.blockW && opts.blockH
+      ? resampleByteMask(opts.blockAlpha, opts.blockW, opts.blockH, w, h)
+      : null;
+
+  let hasBlock = false;
+  let unblockedCount = n;
+  if (blockGrid) {
+    unblockedCount = 0;
+    for (let i = 0; i < n; i++) {
+      if (blockGrid[i] >= 128) hasBlock = true;
+      else unblockedCount++;
+    }
+  }
+  const activeBlockMask = hasBlock ? blockGrid : null;
+
+  let hasTargetRaw = false;
+  let effectiveTargetCount = 0;
+  let effectiveTargetGrid = null;
+  if (rawTargetGrid) {
+    effectiveTargetGrid = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const tVal = rawTargetGrid[i];
+      if (tVal >= 64) {
+        hasTargetRaw = true;
+        if (!activeBlockMask || activeBlockMask[i] < 128) {
+          effectiveTargetGrid[i] = tVal;
+          effectiveTargetCount++;
+        }
       }
     }
+    if (!hasTargetRaw) effectiveTargetGrid = null;
+  }
+
+  // Combined normalization exclusion mask: already-colored Subject + Blocked pixels
+  let normExcludeMask = subjectMaskGrid;
+  if (activeBlockMask) {
+    normExcludeMask = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const sVal = subjectMaskGrid ? subjectMaskGrid[i] : 0;
+      const bVal = activeBlockMask[i] >= 128 ? 255 : 0;
+      normExcludeMask[i] = sVal > bVal ? sVal : bVal;
+    }
+  }
+
+  // Edge case: every allowed pixel is blocked (or target is 100% blocked in 'only' mode)
+  const nothingCanBloom =
+    unblockedCount === 0 || (hasTargetRaw && targetMode === 'only' && effectiveTargetCount === 0);
+  if (nothingCanBloom) {
+    const emptyField = new Float32Array(n);
+    emptyField.fill(2.0);
+    return {
+      width: w,
+      height: h,
+      field: emptyField,
+      seedColors: extractSeedColors(seeds, srcRgba, srcW, srcH),
+      seedOffsets: new Array(seeds.length).fill(0),
+    };
   }
 
   const usesObject =
     spread === 'object' || spread === 'organic-object' || spread === 'radial-object';
   const usesOrganic = spread === 'organic' || spread === 'organic-object';
-  const usesRadial = spread === 'radial' || spread === 'radial-object';
 
   const { rgb, edge } = usesObject
     ? downsampleRgbaAndEdges(srcRgba, srcW, srcH, w, h)
     : { rgb: null, edge: null };
   const noiseField = usesOrganic ? buildOrganicNoiseField(w, h) : null;
 
+  // Run Dijkstra with smooth interior-following inside `targetRegion` plus automatic bridging
+  // across background gaps when the origin lies outside the target or targets are disconnected.
+  const runDijkstraWithTargetContinuity = (
+    entries,
+    rgbArg,
+    edgeArg,
+    hugArg,
+    noiseArg,
+    turbArg,
+    seedRefsArg,
+    targetRegion = null
+  ) => {
+    if (!targetRegion) {
+      return runGeodesicDijkstra(
+        w,
+        h,
+        rgbArg,
+        edgeArg,
+        entries,
+        hugArg,
+        flowData,
+        null,
+        noiseArg,
+        turbArg,
+        seedRefsArg,
+        activeBlockMask,
+        null,
+        null
+      );
+    }
+
+    const insideEntries = entries.filter(
+      (e) => targetRegion[e.idx] >= 64 && (!activeBlockMask || activeBlockMask[e.idx] < 128)
+    );
+    let baseDist = null;
+    let allTargetReached = false;
+
+    if (insideEntries.length > 0) {
+      baseDist = runGeodesicDijkstra(
+        w,
+        h,
+        rgbArg,
+        edgeArg,
+        insideEntries,
+        hugArg,
+        flowData,
+        targetRegion,
+        noiseArg,
+        turbArg,
+        seedRefsArg,
+        activeBlockMask,
+        null,
+        null
+      );
+      allTargetReached = true;
+      for (let i = 0; i < n; i++) {
+        if (targetRegion[i] >= 64 && !Number.isFinite(baseDist[i])) {
+          allTargetReached = false;
+          break;
+        }
+      }
+      if (allTargetReached) return baseDist;
+    }
+
+    // Origin outside target OR multiple disconnected target objects -> bridge across unblocked space
+    // while preferring to travel inside target bodies (`preferMask = targetRegion`).
+    // Only apply seed-color affinity if at least one seed was actually inside the target region!
+    const bridgeRefs = insideEntries.length > 0 ? seedRefsArg : null;
+    return runGeodesicDijkstra(
+      w,
+      h,
+      rgbArg,
+      edgeArg,
+      entries,
+      hugArg,
+      flowData,
+      null,
+      noiseArg,
+      turbArg,
+      bridgeRefs,
+      activeBlockMask,
+      targetRegion,
+      baseDist
+    );
+  };
+
   // Build a single normalized arrival field [0..1] from a set of seed entries under `spread`
-  const buildFieldForEntries = (entries, restrictMask = null) => {
+  const buildFieldForEntries = (
+    entries,
+    { targetRegion = null, includeMask = null, excludeMask = normExcludeMask } = {}
+  ) => {
     const seedRefs = usesObject ? sampleSeedRefColors(entries, rgb, w, h) : null;
 
     if (spread === 'radial') {
-      if (!flowData && !restrictMask) {
-        return normalizeFieldRobust(computeRadialField(w, h, entries), subjectMaskGrid);
+      if (!flowData && !activeBlockMask) {
+        return normalizeFieldRobust(computeRadialField(w, h, entries), excludeMask, false, includeMask);
       }
-      const gRaw = runGeodesicDijkstra(w, h, null, null, entries, 0, flowData, restrictMask);
-      return normalizeFieldRobust(gRaw, subjectMaskGrid);
+      const gRaw = runGeodesicDijkstra(
+        w,
+        h,
+        null,
+        null,
+        entries,
+        0,
+        flowData,
+        null,
+        null,
+        0,
+        null,
+        activeBlockMask,
+        null,
+        null
+      );
+      return normalizeFieldRobust(gRaw, excludeMask, false, includeMask);
     }
 
     if (spread === 'organic') {
       // Pure turbulent watercolor vein/tendril flood (ignores photo outlines!)
-      const gRaw = runGeodesicDijkstra(
-        w,
-        h,
-        null,
-        null,
+      const gRaw = runDijkstraWithTargetContinuity(
         entries,
+        null,
+        null,
         0,
-        flowData,
-        restrictMask,
         noiseField,
         1.55,
-        null
+        null,
+        targetRegion
       );
-      const base = normalizeFieldRobust(gRaw, subjectMaskGrid);
-      const out = new Float32Array(w * h);
-      for (let i = 0; i < out.length; i++) {
+      const base = normalizeFieldRobust(gRaw, excludeMask, false, includeMask);
+      const out = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
         out[i] = base[i] + 0.14 * noiseField[i];
       }
-      return normalizeFieldRobust(out, subjectMaskGrid);
+      return normalizeFieldRobust(out, excludeMask, false, includeMask);
     }
 
     if (spread === 'object') {
-      const gRaw = runGeodesicDijkstra(
-        w,
-        h,
+      const gRaw = runDijkstraWithTargetContinuity(
+        entries,
         rgb,
         edge,
-        entries,
         hugStrength,
-        flowData,
-        restrictMask,
         null,
         0,
-        seedRefs
+        seedRefs,
+        targetRegion
       );
-      return normalizeFieldRobust(gRaw, subjectMaskGrid, true);
+      return normalizeFieldRobust(gRaw, excludeMask, true, includeMask);
     }
 
     if (spread === 'organic-object') {
-      const gRaw = runGeodesicDijkstra(
-        w,
-        h,
+      const gRaw = runDijkstraWithTargetContinuity(
+        entries,
         rgb,
         edge,
-        entries,
         hugStrength,
-        flowData,
-        restrictMask,
         noiseField,
         1.25,
-        seedRefs
+        seedRefs,
+        targetRegion
       );
-      const base = normalizeFieldRobust(gRaw, subjectMaskGrid, true);
-      const out = new Float32Array(w * h);
-      for (let i = 0; i < out.length; i++) {
+      const base = normalizeFieldRobust(gRaw, excludeMask, true, includeMask);
+      const out = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
         out[i] = base[i] + 0.12 * noiseField[i];
       }
-      return normalizeFieldRobust(out, subjectMaskGrid, false);
+      return normalizeFieldRobust(out, excludeMask, false, includeMask);
     }
 
     // 'radial-object': outward radial sweep bent and lingered by real object outlines
     const radNorm =
-      !flowData && !restrictMask
-        ? normalizeFieldRobust(computeRadialField(w, h, entries), subjectMaskGrid)
+      !flowData && !activeBlockMask
+        ? normalizeFieldRobust(computeRadialField(w, h, entries), excludeMask, false, includeMask)
         : normalizeFieldRobust(
-            runGeodesicDijkstra(w, h, null, null, entries, 0, flowData, restrictMask),
-            subjectMaskGrid
+            runGeodesicDijkstra(
+              w,
+              h,
+              null,
+              null,
+              entries,
+              0,
+              flowData,
+              null,
+              null,
+              0,
+              null,
+              activeBlockMask,
+              null,
+              null
+            ),
+            excludeMask,
+            false,
+            includeMask
           );
     const geoNorm = normalizeFieldRobust(
-      runGeodesicDijkstra(
-        w,
-        h,
-        rgb,
-        edge,
-        entries,
-        hugStrength,
-        flowData,
-        restrictMask,
-        null,
-        0,
-        seedRefs
-      ),
-      subjectMaskGrid
+      runDijkstraWithTargetContinuity(entries, rgb, edge, hugStrength, null, 0, seedRefs, targetRegion),
+      excludeMask,
+      false,
+      includeMask
     );
-    const out = new Float32Array(w * h);
-    for (let i = 0; i < out.length; i++) {
+    const out = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
       out[i] = 0.5 * radNorm[i] + 0.5 * geoNorm[i];
     }
-    return normalizeFieldRobust(out, subjectMaskGrid);
+    return normalizeFieldRobust(out, excludeMask, false, includeMask);
   };
 
   // Multi-seed builder that handles both Simultaneous and true non-swallowed Staggered ignition!
   const seedOffsets = new Array(seeds.length).fill(0);
 
-  const buildMultiSeedField = (entries, restrictMask = null) => {
-    if (!staggered || restrictMask) {
-      return buildFieldForEntries(entries, restrictMask);
+  const buildMultiSeedField = (entries, fieldOpts = {}) => {
+    if (!staggered) {
+      return buildFieldForEntries(entries, fieldOpts);
     }
 
     // Group entries by seedIdx
@@ -1018,14 +1375,13 @@ export function computeBloomArrivalField(srcRgba, srcW, srcH, seeds, opts = {}) 
       if (grp.length > 0) groups.push({ seedIdx: s, entries: grp });
     }
     if (groups.length <= 1) {
-      return buildFieldForEntries(entries, restrictMask);
+      return buildFieldForEntries(entries, fieldOpts);
     }
 
     // Compute each seed's normalized field individually so staggered offsets scale accurately
     // regardless of hugStrength or texture density — and cap each seed's start time below
     // when earlier seeds would otherwise swallow it!
-    const perSeedFields = groups.map((g) => buildFieldForEntries(g.entries, null));
-    const n = w * h;
+    const perSeedFields = groups.map((g) => buildFieldForEntries(g.entries, fieldOpts));
     const K = groups.length;
     const offsets = new Array(K).fill(0);
 
@@ -1057,53 +1413,40 @@ export function computeBloomArrivalField(srcRgba, srcW, srcH, seeds, opts = {}) 
         if (v < combined[i]) combined[i] = v;
       }
     }
-    return normalizeFieldRobust(combined, subjectMaskGrid);
+    return normalizeFieldRobust(
+      combined,
+      fieldOpts.excludeMask || normExcludeMask,
+      false,
+      fieldOpts.includeMask || null
+    );
   };
 
   let finalField;
+  const isPriorityMode = hasTargetRaw && targetMode === 'priority' && effectiveTargetCount > 0;
+  const isTargetOnlyMode = hasTargetRaw && targetMode === 'only' && effectiveTargetCount > 0;
 
-  if (hasPriority) {
-    // Two-stage SAM "Touched Object First" propagation:
-    // Stage 1 [0.00 .. 0.36]: fill the priority SAM object from the closest touch seed(s).
-    const insideEntries = seedEntries.filter((e) => priorityGrid[e.idx] >= 128);
-    let stage1Seeds = insideEntries;
-    if (stage1Seeds.length === 0) {
-      let bestIdx = -1;
-      let bestD = Infinity;
-      for (let i = 0; i < priorityGrid.length; i++) {
-        if (priorityGrid[i] < 128) continue;
-        const px = i % w;
-        const py = (i - px) / w;
-        for (let s = 0; s < seedEntries.length; s++) {
-          const d = Math.hypot(px - seedEntries[s].x, py - seedEntries[s].y);
-          if (d < bestD) {
-            bestD = d;
-            bestIdx = i;
-          }
-        }
-      }
-      if (bestIdx >= 0) {
-        stage1Seeds = [
-          { idx: bestIdx, x: bestIdx % w, y: Math.floor(bestIdx / w), seedIdx: 0 },
-        ];
-      }
-    }
+  if (isPriorityMode) {
+    // Two-stage "Targets first, then spill to bg" propagation:
+    // Stage 1 [0.00 .. 0.36]: fill selected target object(s) in order from touch seed(s).
+    const stage1Norm = buildFieldForEntries(seedEntries, {
+      targetRegion: spread === 'radial' ? null : effectiveTargetGrid,
+      includeMask: effectiveTargetGrid,
+      excludeMask: normExcludeMask,
+    });
 
-    const stage1Norm = buildFieldForEntries(stage1Seeds, priorityGrid);
-
-    // Stage 2 [0.36 .. 1.00]: spill outward from the entire priority object rim + outside seeds
+    // Stage 2 [0.36 .. 1.00]: spill outward from the entire target rim + outside unblocked seeds
     const stage2Seeds = [];
-    const seenOuter = new Uint8Array(w * h);
+    const seenOuter = new Uint8Array(n);
     for (let y = 0; y < h; y++) {
       const row = y * w;
       for (let x = 0; x < w; x++) {
         const idx = row + x;
-        if (priorityGrid[idx] < 128) continue;
+        if (effectiveTargetGrid[idx] < 64) continue;
         const isRim =
-          (x > 0 && priorityGrid[idx - 1] < 128) ||
-          (x < w - 1 && priorityGrid[idx + 1] < 128) ||
-          (y > 0 && priorityGrid[idx - w] < 128) ||
-          (y < h - 1 && priorityGrid[idx + w] < 128);
+          (x > 0 && effectiveTargetGrid[idx - 1] < 64) ||
+          (x < w - 1 && effectiveTargetGrid[idx + 1] < 64) ||
+          (y > 0 && effectiveTargetGrid[idx - w] < 64) ||
+          (y < h - 1 && effectiveTargetGrid[idx + w] < 64);
         if (isRim) {
           seenOuter[idx] = 1;
           stage2Seeds.push({ idx, x, y, seedIdx: 0 });
@@ -1111,28 +1454,80 @@ export function computeBloomArrivalField(srcRgba, srcW, srcH, seeds, opts = {}) 
       }
     }
     for (const e of seedEntries) {
-      if (priorityGrid[e.idx] < 128 && !seenOuter[e.idx]) {
+      if (
+        effectiveTargetGrid[e.idx] < 64 &&
+        (!activeBlockMask || activeBlockMask[e.idx] < 128) &&
+        !seenOuter[e.idx]
+      ) {
         seenOuter[e.idx] = 1;
         stage2Seeds.push(e);
       }
     }
 
+    // Exclude target pixels from Stage 2 normalization so outside bg spans the full [0.36 .. 1.00]
+    const stage2Exclude = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      const baseEx = normExcludeMask ? normExcludeMask[i] : 0;
+      const tEx = effectiveTargetGrid[i] >= 64 ? 255 : 0;
+      stage2Exclude[i] = baseEx > tEx ? baseEx : tEx;
+    }
+
     const stage2Norm = buildFieldForEntries(
       stage2Seeds.length > 0 ? stage2Seeds : seedEntries,
-      null
+      { targetRegion: null, includeMask: null, excludeMask: stage2Exclude }
     );
 
     const splitT = 0.36;
-    finalField = new Float32Array(w * h);
-    for (let i = 0; i < finalField.length; i++) {
-      if (priorityGrid[i] >= 128) {
+    finalField = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      if (effectiveTargetGrid[i] >= 64) {
         finalField[i] = stage1Norm[i] * splitT;
       } else {
         finalField[i] = splitT + stage2Norm[i] * (1 - splitT);
       }
     }
+  } else if (isTargetOnlyMode) {
+    // "Only selected targets (keep outside ASCII)": wave propagates naturally from origin(s)
+    // and normalizes strictly over the selected target pixels (zero dead wait time!).
+    finalField = buildMultiSeedField(seedEntries, {
+      targetRegion: spread === 'radial' ? null : effectiveTargetGrid,
+      includeMask: effectiveTargetGrid,
+      excludeMask: normExcludeMask,
+    });
   } else {
-    finalField = buildMultiSeedField(seedEntries, null);
+    finalField = buildMultiSeedField(seedEntries, {
+      targetRegion: null,
+      includeMask: null,
+      excludeMask: normExcludeMask,
+    });
+  }
+
+  // Smoothly extrapolate nearest unblocked arrival values 1 cell into blocked edges
+  // so bilinear sampling right outside a blocked object never picks up a stale/1.0 moat.
+  // (Blocked pixels themselves are strictly masked to `beforeBuf` at full resolution in compositing!)
+  if (activeBlockMask) {
+    const patch = new Float32Array(finalField);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        if (activeBlockMask[idx] < 128) continue;
+        let sum = 0;
+        let cnt = 0;
+        for (let k = 0; k < 8; k++) {
+          const nx = x + DX8[k];
+          const ny = y + DY8[k];
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const ni = ny * w + nx;
+          if (activeBlockMask[ni] < 128 && Number.isFinite(finalField[ni])) {
+            sum += finalField[ni];
+            cnt++;
+          }
+        }
+        if (cnt > 0) patch[idx] = sum / cnt;
+      }
+    }
+    finalField = patch;
   }
 
   // Ensure exact seed pixels ignite cleanly, and record exact post-normalization arrival T per seed
@@ -1140,13 +1535,14 @@ export function computeBloomArrivalField(srcRgba, srcW, srcH, seeds, opts = {}) 
   const actualSeedOffsets = new Array(seeds.length).fill(Infinity);
   for (let i = 0; i < seedEntries.length; i++) {
     const e = seedEntries[i];
-    if (!hasPriority) {
+    const inBlocked = activeBlockMask && activeBlockMask[e.idx] >= 128;
+    if (!isPriorityMode && !inBlocked) {
       const off = seedOffsets[e.seedIdx] || 0;
       if (off < finalField[e.idx]) {
         finalField[e.idx] = off;
       }
     }
-    const val = finalField[e.idx];
+    const val = inBlocked ? seedOffsets[e.seedIdx] || 0 : finalField[e.idx];
     if (val < actualSeedOffsets[e.seedIdx]) {
       actualSeedOffsets[e.seedIdx] = val;
     }
@@ -1178,7 +1574,15 @@ export function compositeBloomBuffers(
   layers,
   opts = {}
 ) {
-  const { beforeBuf, afterBuf, sparkBuf = null, photoBuf = null, subjectAlpha = null } = layers;
+  const {
+    beforeBuf,
+    afterBuf,
+    sparkBuf = null,
+    photoBuf = null,
+    subjectAlpha = null,
+    bloomAllowAlpha = null,
+    bloomBlockAlpha = null,
+  } = layers;
   const edgeStyle = opts.edgeStyle || 'spark';
   const edgeWidth = clamp(Number(opts.edgeWidth ?? 0.1), 0.02, 0.28);
   const revealMode = opts.revealMode || 'ascii-to-photo';
@@ -1188,9 +1592,14 @@ export function compositeBloomBuffers(
 
   const applySubjectOverlay = (idx, o, r, g, b, alphaOut) => {
     if (!keepSubject) return [r, g, b, alphaOut];
+    // Block ("stay ASCII") strictly overrides Keep subject in color so red-blocked regions
+    // are guaranteed to remain in the un-bloomed before state.
+    const blk = bloomBlockAlpha ? bloomBlockAlpha[idx] : 0;
+    if (blk >= 255) return [r, g, b, alphaOut];
+    const blkKeep = blk > 0 ? 1 - blk / 255 : 1;
     const sa = subjectAlpha[idx];
     if (maskMode === 'ascii-only') {
-      const outside = 1 - sa / 255;
+      const outside = (1 - sa / 255) * blkKeep;
       if (outside <= 0) return [r, g, b, alphaOut];
       const inside = 1 - outside;
       const pA = photoBuf[o + 3];
@@ -1202,7 +1611,7 @@ export function compositeBloomBuffers(
       ];
     }
     if (sa <= 0) return [r, g, b, alphaOut];
-    const a = sa / 255;
+    const a = (sa / 255) * blkKeep;
     const ia = 1 - a;
     const pA = photoBuf[o + 3];
     return [
@@ -1264,12 +1673,29 @@ export function compositeBloomBuffers(
 
       const idx = outRow + x;
       const o = idx * 4;
-      const d = front - T;
+      const allow = bloomAllowAlpha ? bloomAllowAlpha[idx] : 255;
 
       const br = beforeBuf[o];
       const bg = beforeBuf[o + 1];
       const bb = beforeBuf[o + 2];
       const ba = transparentBg ? beforeBuf[o + 3] : 255;
+
+      if (allow === 0) {
+        let r = br;
+        let g = bg;
+        let b = bb;
+        let aOut = ba;
+        if (keepSubject) {
+          [r, g, b, aOut] = applySubjectOverlay(idx, o, r, g, b, aOut);
+        }
+        outBuf[o] = r;
+        outBuf[o + 1] = g;
+        outBuf[o + 2] = b;
+        outBuf[o + 3] = transparentBg ? clamp(Math.round(aOut), 0, 255) : 255;
+        continue;
+      }
+
+      const d = front - T;
       const ar = afterBuf[o];
       const ag = afterBuf[o + 1];
       const ab = afterBuf[o + 2];
@@ -1397,6 +1823,15 @@ export function compositeBloomBuffers(
           g = Math.min(255, g + 72 * core);
           b = Math.min(255, b + 72 * core);
         }
+      }
+
+      if (allow < 255) {
+        const m = allow / 255;
+        const im = 1 - m;
+        r = br * im + r * m;
+        g = bg * im + g * m;
+        b = bb * im + b * m;
+        if (transparentBg) aOut = ba * im + aOut * m;
       }
 
       if (keepSubject) {
@@ -1562,6 +1997,61 @@ export function drawFlowMapOverlay(ctx, outW, outH, flowMap, scratchCanvas) {
 }
 
 /**
+ * Draw color-coded Bloom Target (emerald green) & Block (coral red) guide overlays on preview canvas.
+ * Block takes visual precedence over Target so overlapping edits stay razor-clear with zero brown mud.
+ */
+export function drawBloomRegionOverlay(ctx, outW, outH, targetMask, blockMask, scratchCanvas) {
+  const hasT = Boolean(targetMask && targetMask.hasStroke);
+  const hasB = Boolean(blockMask && blockMask.hasStroke);
+  if (!hasT && !hasB) return;
+
+  const tAlpha = hasT ? targetMask.getAlphaBuffer() : null;
+  const bAlpha = hasB ? blockMask.getAlphaBuffer() : null;
+  const w = hasT ? targetMask.width : blockMask.width;
+  const h = hasT ? targetMask.height : blockMask.height;
+  if (!w || !h) return;
+
+  const bAligned =
+    bAlpha && (blockMask.width === w && blockMask.height === h)
+      ? bAlpha
+      : bAlpha
+        ? resampleByteMask(bAlpha, blockMask.width, blockMask.height, w, h)
+        : null;
+
+  if (scratchCanvas.width !== w || scratchCanvas.height !== h) {
+    scratchCanvas.width = w;
+    scratchCanvas.height = h;
+  }
+  const sCtx = scratchCanvas.getContext('2d');
+  const img = sCtx.createImageData(w, h);
+  const d = img.data;
+  const n = w * h;
+
+  for (let i = 0; i < n; i++) {
+    const ba = bAligned ? bAligned[i] : 0;
+    const ta = tAlpha ? tAlpha[i] : 0;
+    const o = i * 4;
+    if (ba > 12) {
+      d[o] = 255;
+      d[o + 1] = 88;
+      d[o + 2] = 112;
+      d[o + 3] = Math.round((ba / 255) * 118);
+    } else if (ta > 12) {
+      d[o] = 110;
+      d[o + 1] = 231;
+      d[o + 2] = 183;
+      d[o + 3] = Math.round((ta / 255) * 102);
+    } else {
+      d[o + 3] = 0;
+    }
+  }
+  sCtx.putImageData(img, 0, 0);
+  ctx.save();
+  ctx.drawImage(scratchCanvas, 0, 0, outW, outH);
+  ctx.restore();
+}
+
+/**
  * Desaturate an RGBA buffer in-place toward its luminance by `keepSat` (0..1).
  * Used when `colorMode === 'rgb'` in Color Bloom so Full RGB gives a muted low-chroma ASCII
  * starting look distinct from pure B&W Grayscale and Mono tint!
@@ -1606,14 +2096,41 @@ export function bakeBloomLayers(
   const bgColor = resolveBgColor(state);
 
   // Extract resampled mask alpha once when mask is active
+  const extractMaskAlpha = (m) => {
+    sCtx.clearRect(0, 0, outW, outH);
+    sCtx.drawImage(m.canvas, 0, 0, outW, outH);
+    const mData = sCtx.getImageData(0, 0, outW, outH).data;
+    const alpha = new Uint8Array(outW * outH);
+    for (let i = 0; i < alpha.length; i++) {
+      alpha[i] = mData[i * 4 + 3];
+    }
+    return alpha;
+  };
+
   let subjectAlpha = null;
   if (useMask) {
-    sCtx.clearRect(0, 0, outW, outH);
-    sCtx.drawImage(mask.canvas, 0, 0, outW, outH);
-    const mData = sCtx.getImageData(0, 0, outW, outH).data;
-    subjectAlpha = new Uint8Array(outW * outH);
-    for (let i = 0; i < subjectAlpha.length; i++) {
-      subjectAlpha[i] = mData[i * 4 + 3];
+    subjectAlpha = extractMaskAlpha(mask);
+  }
+
+  // Extract Bloom Target (only-targets mode) & Block (stay-ASCII) masks at full output resolution
+  const targetMask = opts.targetMask || null;
+  const blockMask = opts.blockMask || null;
+  const useOnlyTarget = Boolean(
+    targetMask && targetMask.hasStroke && targetMask.canvas && (state.bloomTargetMode || 'only') === 'only'
+  );
+  const useBlock = Boolean(blockMask && blockMask.hasStroke && blockMask.canvas);
+
+  let bloomAllowAlpha = null;
+  let bloomBlockAlpha = null;
+  if (useOnlyTarget || useBlock) {
+    const tAlpha = useOnlyTarget ? extractMaskAlpha(targetMask) : null;
+    const bAlpha = useBlock ? extractMaskAlpha(blockMask) : null;
+    bloomBlockAlpha = bAlpha;
+    bloomAllowAlpha = new Uint8Array(outW * outH);
+    for (let i = 0; i < bloomAllowAlpha.length; i++) {
+      const t = tAlpha ? tAlpha[i] : 255;
+      const b = bAlpha ? bAlpha[i] : 0;
+      bloomAllowAlpha[i] = b === 0 ? t : b === 255 ? 0 : Math.round((t * (255 - b)) / 255);
     }
   }
 
@@ -1716,6 +2233,8 @@ export function bakeBloomLayers(
     sparkBuf,
     photoBuf,
     subjectAlpha: overlaySubjectAlpha,
+    bloomAllowAlpha,
+    bloomBlockAlpha,
     maskMode,
     transparentBg,
   };
